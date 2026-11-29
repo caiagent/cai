@@ -36,8 +36,10 @@ import sys
 import threading
 from importlib.metadata import version, PackageNotFoundError
 
-# optional: real tab completion when argcomplete is installed (pip install
-# argcomplete). absent, the completer hooks below are simply never consulted.
+# tab completion. argcomplete is a dependency, but the shell still has to be
+# told about cai once: `cai completion install` (see cai.completion).
+# the import stays guarded so an editable install that predates the dependency
+# keeps running (without completion) until it is reinstalled.
 try:
     import argcomplete
 except ImportError:
@@ -188,6 +190,35 @@ def _add_python_subparser(sub):
         help="list the packages installed in the managed virtualenv.",
         description="list the packages installed in the managed virtualenv "
                     "(created first if needed).")
+
+
+def _add_completion_subparser(sub):
+    """`cai completion` - set up shell tab completion (see cai.completion)."""
+    completion_parser = sub.add_parser(
+        "completion",
+        help="install or remove shell tab completion, then exit.",
+        description="set up tab completion for bash and zsh. `install` writes "
+                    "the completion hook to ~/.config/cai/completion.sh and "
+                    "sources it from the rc file of each shell it detects.")
+    completion_sub = completion_parser.add_subparsers(dest="completion_command",
+                                                      required=True)
+    install_parser = completion_sub.add_parser(
+        "install",
+        help="install completion for the shells detected (bash, zsh).",
+        description="install tab completion for every shell detected - the "
+                    "login shell ($SHELL) and any whose rc file exists - and "
+                    "print each step. safe to run again.")
+    install_parser.add_argument("--shell",
+                                action="append",
+                                choices=("bash", "zsh"),
+                                default=None,
+                                help="install for this shell instead of the "
+                                     "detected ones (repeatable).")
+    completion_sub.add_parser(
+        "uninstall",
+        help="remove completion from the rc files and delete the hook.",
+        description="take the cai line out of ~/.bashrc and ~/.zshrc and "
+                    "delete ~/.config/cai/completion.sh.")
 
 
 def cai_version():
@@ -359,6 +390,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command")
     _add_extend_subparser(sub)
     _add_python_subparser(sub)
+    _add_completion_subparser(sub)
     return parser
 
 
@@ -677,6 +709,13 @@ def main(argv=None):
     if args.command == "extend":
         from cai import extend
         return extend.run(args, parser)
+    if args.command == "completion":
+        if argcomplete is None:
+            parser.error("completion needs argcomplete: pip install argcomplete")
+        from cai import completion
+        if args.completion_command == "install":
+            return completion.install(args.shell)
+        return completion.uninstall()
     if args.command == "python":
         from cai import pytool
         if args.python_command == "install":

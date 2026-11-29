@@ -19,6 +19,18 @@ make dev            # pip install -e .[dev]
 
 Requires Python >= 3.11.
 
+### Shell completion
+
+```sh
+cai completion install      # bash and zsh, whichever you use
+cai completion uninstall
+```
+
+`install` detects your shells (the login shell, and any whose rc file exists),
+writes the completion hook to `~/.config/cai/completion.sh` and adds one line
+sourcing it to `~/.bashrc` / `~/.zshrc`, printing each step. Running it again
+changes nothing; `--shell bash` names a shell instead of detecting.
+
 ## Configuration
 
 Everything lives under `~/.config/cai/`. Two files are required:

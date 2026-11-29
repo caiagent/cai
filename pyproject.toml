@@ -1,6 +1,6 @@
 [project]
 name = "cai"
-version = "0.1.30"
+version = "0.1.31"
 description = "A small LLM agent, built from scratch layer by layer."
 license = "MIT"
 requires-python = ">=3.11"
@@ -8,6 +8,7 @@ dependencies = [
     "requests",
     "urllib3",
     "mcp==2.3.0",
+    "argcomplete>=3",
 ]
 
 [project.optional-dependencies]
