@@ -121,9 +121,13 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
 
         prefix + ["env", "NAME=value", ...] + command
 
-    two holes are filled in the prefix's arguments: {scratch} with `scratch`
+    these holes are filled in the prefix's arguments: {scratch} with `scratch`
     (the agent's scratch directory - ValueError when the prefix names it and
-    there is none) and {cwd} with the working directory.
+    there is none), {cwd} with the working directory, and {python} /
+    {python_base} with the installation cai itself runs from (sys.prefix /
+    sys.base_prefix - the same directory unless cai lives in a venv). a
+    mcps/<name>.py server is run by that interpreter, so those are the paths
+    its sandbox has to show for the server to start at all.
 
     a sandbox may start its command with an environment of its own, so the
     variables the tool process cannot work without do not ride on the
@@ -139,6 +143,10 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
             arg = arg.replace("{scratch}", scratch)
         if "{cwd}" in arg:
             arg = arg.replace("{cwd}", os.getcwd())
+        if "{python_base}" in arg:
+            arg = arg.replace("{python_base}", sys.base_prefix)
+        if "{python}" in arg:
+            arg = arg.replace("{python}", sys.prefix)
         argv.append(arg)
     carried = {}
     for key, value in os.environ.items():
@@ -355,25 +363,69 @@ class LocalMCPServer:
         _kill_tree(process)
 
 
+def _signal_tree(process, signum):
+    """send `signum` to the server's process group, falling back to the
+    server process alone when the group cannot be signalled. False when
+    nothing could be signalled at all.
+
+    killpg is refused (EPERM) when the server runs behind a sandbox that
+    changes its credentials or confines signals - a setuid launcher, a
+    user namespace, a Landlock/seccomp policy cai itself runs under. the
+    direct child is then the most that can be reached; often not even that."""
+    try:
+        os.killpg(process.pid, signum)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        os.kill(process.pid, signum)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _close_pipe(pipe):
+    if pipe is None: return
+    try:
+        pipe.close()
+    except OSError:
+        pass
+
+
+def _exits_within(process, seconds):
+    try:
+        process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
 def _kill_tree(process):
     """end a server and everything it spawned (it leads its own session, so
     one killpg covers the tree): SIGTERM, a short grace, then SIGKILL. a
-    None or already-exited process is a no-op."""
+    None or already-exited process is a no-op.
+
+    never raises and never waits forever: a server cai is not permitted to
+    signal (see _signal_tree) is asked to leave the only way left - its
+    stdin is closed, which a stdio MCP server reads as the end of the
+    session - and one that outlives even that is logged and left behind."""
     if process is None: return
     if process.poll() is not None: return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        if process.poll() is not None: return
-        time.sleep(0.02)
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    process.wait()
+    # EOF on stdin first: it needs no permission, and it is what lets a
+    # sandbox launcher that cannot be signalled wind its command down.
+    _close_pipe(process.stdin)
+    signalled = _signal_tree(process, signal.SIGTERM)
+    if _exits_within(process, 1.0): return
+    if _signal_tree(process, signal.SIGKILL):
+        signalled = True
+    if _exits_within(process, 2.0): return
+    if signalled:
+        log.warning("MCP server pid %s did not exit after SIGKILL", process.pid)
+    else:
+        log.warning("MCP server pid %s could not be signalled (no permission) "
+                    "and did not exit on stdin EOF; leaving it running", process.pid)
 
 
 class RemoteMCPServer:
@@ -1151,7 +1203,10 @@ def sandbox(name, command):
     takes a command to run works. None means no sandbox.
 
     {scratch} and {cwd} in an argument are replaced with the agent's scratch
-    directory and the working directory. cai passes its own CAI_* variables
+    directory and the working directory; {python} and {python_base} with the
+    python installation cai runs from (sys.prefix and sys.base_prefix - one
+    directory unless cai is in a venv), which a mcps/<name>.py server needs
+    to see because cai's interpreter is what runs it. cai passes its own CAI_* variables
     (and a declared server's env=) to the process through env(1), whatever
     the wrapper does with the environment - see sandboxed_command.
 

@@ -385,6 +385,16 @@ def test_scratch_hole_without_a_scratch_dir_is_refused():
         sandboxed_command(["wrap", "--rw", "{scratch}", "--"], ["prog"])
 
 
+def test_python_holes_name_the_installation_cai_runs_from(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("CAI_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(sys, "prefix", "/opt/venv")
+    monkeypatch.setattr(sys, "base_prefix", "/opt/pyenv/versions/3.12")
+    argv = sandboxed_command(["wrap", "--ro={python}", "--ro", "{python_base}", "--"], ["prog"])
+    assert argv == ["wrap", "--ro=/opt/venv", "--ro", "/opt/pyenv/versions/3.12", "--", "prog"]
+
+
 def test_sandboxed_command_layout(monkeypatch):
     for key in list(os.environ):
         if key.startswith("CAI_"):

@@ -313,6 +313,17 @@ cai.sandbox("fs", None)
 - `{scratch}` and `{cwd}` in an argument become the agent's scratch directory
   and the working directory — the two paths a wrapper usually has to be told
   to show.
+- `{python}` and `{python_base}` become the Python installation cai itself
+  runs from (`sys.prefix` and `sys.base_prefix` — the same directory unless
+  cai is installed in a venv). A `mcps/<name>.py` server is run by cai's
+  interpreter, so a sandbox that hides it cannot start the server:
+  `["bwrap", …, "--ro-bind", "{python}", "{python}"]` shows exactly that
+  installation (one pyenv version, not all of `~/.pyenv`). `init.py` is
+  Python, so the fragment can be written once and shared:
+  `PY = ["--ro-bind", "{python}", "{python}"]`, then `[…] + PY` per sandbox.
+  A server that should not see cai's installation at all can be declared
+  with an interpreter of its own:
+  `cai.mcp_server("adb", command=["/usr/bin/python3", "/path/adb.py"])`.
 - A wrapper may start its command with a clean environment, so cai does not
   count on the inherited one: its own `CAI_*` variables (and a declared
   server's `env=`) are handed over through `env(1)`, placed between your

@@ -154,3 +154,47 @@ def test_a_registry_without_an_agent_still_blocks_to_completion(tmp_path):
         assert registry.dispatch("slow__nap", {"seconds": 0.2}) == "slept 0.2"
     finally:
         registry.close()
+
+
+# ---------------------------------------------------------------------------
+# a server cai may not signal (a sandbox that changes its credentials or
+# confines signals): the kill is refused with EPERM, and must not raise
+# ---------------------------------------------------------------------------
+def _refuse(*args):
+    raise PermissionError(1, "Operation not permitted")
+
+
+def _spawn(source):
+    import subprocess
+    return subprocess.Popen([sys.executable, "-c", source],
+                            stdin=subprocess.PIPE,
+                            start_new_session=True)
+
+
+def test_kill_tree_falls_back_to_the_child_when_the_group_is_refused(monkeypatch):
+    from cai.tools import _kill_tree
+    process = _spawn("import time; time.sleep(60)")
+    monkeypatch.setattr(os, "killpg", _refuse)
+    _kill_tree(process)
+    assert process.poll() is not None
+
+
+def test_kill_tree_ends_an_unsignallable_server_by_closing_its_stdin(monkeypatch):
+    from cai.tools import _kill_tree
+    process = _spawn("import sys; sys.stdin.read()")
+    monkeypatch.setattr(os, "killpg", _refuse)
+    monkeypatch.setattr(os, "kill", _refuse)
+    _kill_tree(process)
+    assert process.poll() == 0
+
+
+def test_kill_tree_gives_up_quietly_on_a_server_it_cannot_stop(monkeypatch):
+    from cai.tools import _kill_tree
+    process = _spawn("import time; time.sleep(60)")
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "killpg", _refuse)
+        patched.setattr(os, "kill", _refuse)
+        _kill_tree(process)      # no raise, no hang
+        assert process.poll() is None
+    process.kill()
+    process.wait()
