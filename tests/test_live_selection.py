@@ -282,6 +282,22 @@ def test_a_skill_stack_keeps_its_foundation_when_the_top_is_removed(tmp_path):
     assert refused(agent.messages, "c1_1")
 
 
+def test_removing_a_skill_keeps_a_tool_another_active_skill_declares(tmp_path):
+    """writer and stack both declare gamma: removing writer drops writer's body
+    and beta, but gamma stays - stack still declares it."""
+    api = ScriptedApi([["beta", "gamma"], "done"])
+    agent = make_agent(tmp_path, api, skills=["writer", "stack"])
+    agent.set_selected_skills(["stack", "reader"])
+    assert agent.get_selected_skills() == ["stack", "reader"]
+    assert sorted(agent.get_selected_tools()) == ["alpha", "gamma"]
+    run(agent)
+    assert "STACK BODY" in api.system(0)
+    assert "WRITER BODY" not in api.system(0)
+    assert sorted(api.offered(0)) == ["alpha", "gamma"]
+    assert EXECUTED == ["gamma"]
+    assert refused(agent.messages, "c1_0")           # beta was writer's alone
+
+
 def test_base_prompt_comes_before_the_skill_bodies(tmp_path):
     api = ScriptedApi(["done"])
     agent = make_agent(tmp_path, api, system_prompt="BASE", skills=["reader"])

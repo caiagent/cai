@@ -817,3 +817,22 @@ def test_prompt_search_keeps_newest_first_and_ranks_phrase_hits_first():
     entries = ["crash in the tui", "tui crash on resize", "add themes", "the tui crash again"]
     names = [name for name, _ in _filter_and_sort(entries, "tui crash", None, _terms_match)]
     assert names == ["tui crash on resize", "the tui crash again", "crash in the tui"]
+
+
+def test_running_subagents_walks_from_the_sessions_own_children(monkeypatch):
+    """the session's agent is not looked up among the sockets - its socket
+    keeps the name it was bound under while a loaded session renames the
+    agent - so the walk starts from the children ids it reports itself."""
+    from cai.agents_registry import AgentsRegistry
+    from cai.tui import status
+
+    infos = {}
+    infos["bound-name"] = {"name": "loaded-name", "children": ["kid"]}
+    infos["kid"] = {"name": "kid", "children": ["grandkid", "gone"]}
+    infos["grandkid"] = {"name": "grandkid", "children": []}
+    infos["stranger"] = {"name": "stranger", "children": []}
+    monkeypatch.setattr(AgentsRegistry, "list_names", staticmethod(lambda: list(infos)))
+    monkeypatch.setattr(status, "_agent_control", lambda name, op: infos.get(name))
+
+    assert status._running_subagents(["kid"]) == ["kid", "grandkid"]
+    assert status._running_subagents([]) == []

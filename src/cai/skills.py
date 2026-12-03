@@ -290,16 +290,20 @@ class SkillsRegistry:
         self._skills[name] = skill
 
     def remove(self, name):
-        """deactivate a skill: drop its name, its prompt, and deselect every tool
-        it declared - even one also selected by hand or shared with another skill
-        (kept deliberately simple). the tools stay registered; dependency skills
-        it pulled in stay active."""
+        """deactivate a skill: drop its name, its prompt, and deselect the tools
+        it declared - even one also selected by hand, but not one a skill that
+        is still active declares too: that skill keeps working. the tools stay
+        registered; dependency skills it pulled in stay active."""
         if name in self._names:
             self._names.remove(name)
         skill = self._skills.pop(name, None)
         if skill is None:
             return
+        still_declared = set()
+        for other in self._skills.values():
+            still_declared.update(other.tools)
         for tool_name in skill.tools:
+            if tool_name in still_declared: continue
             self.tools_registry.deselect(tool_name)
 
     @property

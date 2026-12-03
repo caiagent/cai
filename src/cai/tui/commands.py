@@ -161,6 +161,22 @@ def _clear(ctx):
     _refresh_tokens(ctx.status)
 
 
+def _new(ctx):
+    """:new - leave this session and start a fresh one in its place: the
+    served agent is swapped for a branch of itself with an empty conversation
+    (model, base prompt, tools and skills carry over). the branch has its own
+    name, so the session left behind keeps its autosaved .flow - it stays in
+    :sessions - and this one writes its own from its first turn."""
+    spec = {}
+    spec["messages"] = []
+    if ctx.client.clone(spec) is None:
+        ctx.screen.write("[:new failed]\n", kind=Screen.ERROR, block=True)
+        return
+    ctx.screen.history_tree = None
+    ctx.screen.clear_buffer()
+    _refresh_tokens(ctx.status)
+
+
 def _redraw(ctx):
     ctx.screen.clear_buffer()
     _replay_messages(ctx.screen, ctx.client.get_messages(), ctx.settings)
@@ -238,6 +254,7 @@ _SESSION_COMMANDS = [
     _Command("save", "save the session (optional path)", _save, takes_arg=True),
     _Command("load", "load a session file (path)", _load, takes_arg=True, idle=True),
     _Command("clear", "clear the conversation view", _clear, idle=True),
+    _Command("new", "start a new session (this one stays in :sessions)", _new, idle=True),
     _Command("redraw", "repaint the view from the conversation", _redraw, idle=True),
 ]
 

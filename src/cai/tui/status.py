@@ -287,11 +287,14 @@ class _Pending:
         self._screen.add_widget("pending", lines, bottom=True)
 
 
-def _running_subagents(client):
+def _running_subagents(children):
     """display names of the live sub-agents descended from this session's
-    agent, read solely over the agents sockets (like the :agents view):
-    every live agent answers get_info, and the descendants are walked
-    through the children lists starting from this agent."""
+    agent, given the ids of its own children (its get_info, read over the
+    session's connection). the descendants are read solely over the agents
+    sockets (like the :agents view): every live agent answers get_info, and
+    the walk follows the children lists down. the session's own agent is not
+    looked up among the sockets: its socket keeps the name it was bound
+    under, while a loaded session or :new gives the agent another."""
     from cai.agents_registry import AgentsRegistry
 
     infos = {}
@@ -299,11 +302,9 @@ def _running_subagents(client):
         info = _agent_control(name, "get_info")
         if info is None: continue
         infos[name] = info
-    self_name = client.get_info().get("name", "")
-    self_info = infos.get(self_name) or {}
 
     running = []
-    pending = list(self_info.get("children") or [])
+    pending = list(children or [])
     seen = set()
     while pending:
         child_id = pending.pop(0)
@@ -731,10 +732,7 @@ class _PollLoop(threading.Thread):
             # the walk over every live agent's socket.
             names = []
             if info.get("children"):
-                try:
-                    names = _running_subagents(self._client)
-                except OSError:
-                    continue
+                names = _running_subagents(info.get("children"))
             self._agent_chips.set_names(names)
             self._status_panel.set_subagents(names)
             self._status_panel.refresh()

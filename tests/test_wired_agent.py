@@ -825,6 +825,52 @@ def test_agent_client_clone_swaps_behind_the_same_socket(tmp_path):
         thread.join(timeout=5)
 
 
+def test_new_command_swaps_in_an_empty_session_and_leaves_the_old_one(tmp_path):
+    """:new - the tab's agent becomes a fresh branch with no conversation but
+    the same model; the agent left behind keeps its own."""
+    from cai.tui import AgentClient
+    from cai.tui.commands import _new
+
+    class _Screen:
+        history_tree = object()
+        cleared = 0
+
+        def clear_buffer(self):
+            self.cleared += 1
+
+    class _Status:
+        tokens = None
+
+        def set_tokens(self, count):
+            self.tokens = count
+
+    class _Ctx:
+        pass
+
+    path = str(tmp_path / "n.sock")
+    agent = make_agent(api=FakeApi(chunks=["hi"]))
+    agent.messages = [{"role": "user", "content": "old talk"}]
+    served = UnixWiredAgent(agent, path)
+    thread = threading.Thread(target=served.serve, daemon=True)
+    thread.start()
+    ctx = _Ctx()
+    ctx.client = AgentClient(path)
+    ctx.screen = _Screen()
+    ctx.status = _Status()
+    try:
+        _new(ctx)
+        assert served.agent.name != agent.name
+        assert ctx.client.get_messages() == []
+        assert served.agent.model == agent.model
+        assert agent.messages == [{"role": "user", "content": "old talk"}]
+        assert ctx.screen.cleared == 1 and ctx.screen.history_tree is None
+        assert ctx.status.tokens == 0
+    finally:
+        ctx.client.close()
+        served.close()
+        thread.join(timeout=5)
+
+
 # --------------------------------------------------------------------------
 # many clients at once: broadcast turns, unicast control replies, first-wins
 # --------------------------------------------------------------------------
