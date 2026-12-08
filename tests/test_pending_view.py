@@ -75,6 +75,11 @@ class _FakeClient:
     def __init__(self, steers):
         self.steers = list(steers)
         self.removed = []
+        self.steered = []
+
+    def steer(self, text, origin=None):
+        self.steered.append(text)
+        self.steers.append(text)
 
     def get_steer(self):
         return list(self.steers)
@@ -88,9 +93,10 @@ class _FakeClient:
 
 
 class _FakeScreen:
-    def __init__(self):
+    def __init__(self, key="action_fn"):
         self.written = []
         self.opened = []
+        self.key = key
 
     def write(self, text, kind=None, block=False):
         self.written.append(text)
@@ -103,16 +109,20 @@ class _FakeScreen:
             kwargs["label_fn"](node)
             kwargs["color_fn"](node)
             kwargs["preview_fn"](node, 40, 5)
-        kwargs["action_fn"](nodes[0]["id"])
+        kwargs[self.key](nodes[0]["id"])
         return None
 
 
 class _FakePending:
     def __init__(self):
         self.removed = 0
+        self.queued = 0
 
     def user_removed(self):
         self.removed += 1
+
+    def user_queued(self):
+        self.queued += 1
 
 
 def test_open_pending_writes_a_note_when_nothing_is_pending():
@@ -147,6 +157,46 @@ def test_open_pending_removes_a_queued_prompt_and_updates_the_chip():
     tui._open_pending(screen, _FakeClient([]), jobs, pending)
     assert jobs.snapshot() == ["second"]
     assert pending.removed == 1
+
+
+def test_open_pending_switches_a_queued_prompt_to_a_steer():
+    screen = _FakeScreen(key="toggle_fn")
+    client = _FakeClient([])
+    jobs = tui._Jobs()
+    jobs.put("first")
+    jobs.put("second")
+    pending = _FakePending()
+    tui._open_pending(screen, client, jobs, pending)
+    assert client.steered == ["first"]
+    assert jobs.snapshot() == ["second"]
+    assert pending.removed == 1
+    assert pending.queued == 0
+
+
+def test_open_pending_switches_a_steer_to_the_back_of_the_queue():
+    screen = _FakeScreen(key="toggle_fn")
+    client = _FakeClient(["steer me"])
+    jobs = tui._Jobs()
+    jobs.put("later")
+    pending = _FakePending()
+    tui._open_pending(screen, client, jobs, pending)
+    assert client.removed == [(0, "steer me")]
+    assert client.steers == []
+    assert jobs.snapshot() == ["later", "steer me"]
+    assert pending.queued == 1
+    assert client.steered == []
+
+
+def test_open_pending_does_not_steer_a_continue_turn():
+    screen = _FakeScreen(key="toggle_fn")
+    client = _FakeClient([])
+    jobs = tui._Jobs()
+    jobs.put(tui._CONTINUE)
+    pending = _FakePending()
+    tui._open_pending(screen, client, jobs, pending)
+    assert client.steered == []
+    assert jobs.snapshot() == [tui._CONTINUE]
+    assert pending.removed == 0
 
 
 def test_tab_toggles_status_unless_a_live_element_owns_it():

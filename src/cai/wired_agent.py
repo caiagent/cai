@@ -584,6 +584,8 @@ class WiredAgent:
             value = {}
             value["name"] = agent.name
             value["model"] = agent.model
+            value["skills"] = list(agent.get_selected_skills())
+            value["tools"] = list(agent.get_selected_tools())
             value["cwd"] = agent.get_cwd()
             value["children"] = children
             value["system_prompt"] = agent.system_prompt

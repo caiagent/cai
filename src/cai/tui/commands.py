@@ -235,7 +235,7 @@ _SESSION_COMMANDS = [
                                       ctx.tab.shared.requests, ctx.status)),
     _Command("status", "toggle the status panel (Tab): model, cwd, skills, tools, sub-agents",
              lambda ctx: ctx.tab.status_panel.toggle()),
-    _Command("pending", "remove queued prompts / steers before they run",
+    _Command("pending", "remove queued prompts / steers before they run, or switch one to the other",
              lambda ctx: _open_pending(ctx.screen, ctx.client, ctx.jobs, ctx.tab.pending)),
     _Command("system", "view / edit the system prompt",
              lambda ctx: _open_system(ctx.screen, ctx.client), idle=True),

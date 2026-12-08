@@ -2,7 +2,7 @@
 
 This is a thin adapter over the generic tree overlay (overlays/tree.py): it maps
 an agent node to a row label and a status color, marks the agent you are viewing
-from (self) bold, and forwards the preview/kill callbacks the caller supplies.
+from (self) bold with an arrow to its left, and forwards the preview/kill callbacks the caller supplies.
 The data (one node per agent across the registry, finished agents kept) and the
 preview/stop logic live in cli.py - this module is pure presentation.
 
@@ -68,6 +68,7 @@ def prompt_agents_overlay(screen, fetch_fn, preview_fn, stop_fn=None, self_id=No
         preview_fn=preview_fn,
         color_fn=_color,
         is_self_fn=_is_self,
+        self_marker='➤',
         action_fn=stop_fn,
         title="agents",
         hints='  j/k /:search ↵:attach ^K:kill ESC:cancel',

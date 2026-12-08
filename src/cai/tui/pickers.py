@@ -16,7 +16,9 @@ from cai.session import SessionsRegistry
 from cai.wire import Wire
 from cai.tui.transcript import _AttachView, _Transcript, _replay_messages
 from cai.tui.client import _CONTINUE, _agent_control
-from cai.tui.status import _show_agent_errors
+from cai.tui.status import (
+    _agent_status_lines, _flow_status_lines, _pack_names, _show_agent_errors,
+)
 
 
 def _open_messages(screen, client, status):
@@ -332,7 +334,9 @@ def _open_pending(screen, client, jobs, pending):
     """open the :pending view: the steers the agent holds and the prompts
     queued locally behind the running turn, oldest first. Ctrl-K removes the
     highlighted one (a steer over the wire, a prompt from the local queue);
-    Enter/Esc close. opens only when there is something to show."""
+    Tab switches it between the two: a queued prompt becomes a steer (folded
+    into the running turn), a steer goes to the back of the queue (a turn of
+    its own). Enter/Esc close. opens only when there is something to show."""
     from cai.screen.ansi import wrap_ansi, SGR_DIM_GRAY, SGR_AZURE_ON_DGRAY, SGR_RESET
 
     def _fetch():
@@ -372,14 +376,33 @@ def _open_pending(screen, client, jobs, pending):
                 pending.user_removed()
             return
 
+    def _switch(nid):
+        # each side is taken out first, guarded by its text, and only what
+        # really came out is handed to the other - an entry a run consumed
+        # between the listing and the keypress is never sent twice.
+        for node in _fetch():
+            if node["id"] != nid: continue
+            if node["item"] is _CONTINUE:
+                return                      # a continue turn has no text to steer
+            if node["kind"] == "steer":
+                if client.remove_steer(node["index"], node["item"]):
+                    pending.user_queued()
+                    jobs.put(node["item"])
+                return
+            if jobs.remove(node["index"], node["item"]):
+                pending.user_removed()
+                client.steer(node["item"])
+            return
+
     screen.prompt_tree_overlay(
         _fetch,
         label_fn=_label,
         preview_fn=_preview,
         color_fn=_color,
         action_fn=_remove,
+        toggle_fn=_switch,
         title="pending",
-        hints='  j/k PgUp/Dn:preview /:search ^K:remove ESC:close',
+        hints='  j/k PgUp/Dn:preview /:search Tab:queue⇄steer ^K:remove ESC:close',
     )
 
 
@@ -568,13 +591,17 @@ def _attach_agent(screen, node, cfg, stop_fn, requests, limit_fn=None):
         def _kill():
             stop_fn(name)
 
+        def _status(max_rows, max_cols):
+            return _agent_status_lines(name, max_rows, max_cols)
+
         try:
             action = screen.prompt_attach_overlay(view,
                                                   title=title,
                                                   watch=channel,
                                                   drain_fn=_drain,
                                                   kill_fn=_kill,
-                                                  ctx_fn=_ctx)
+                                                  ctx_fn=_ctx,
+                                                  status_fn=_status)
         finally:
             try:
                 channel.close()
@@ -612,6 +639,61 @@ def _conversation_tail(messages, width, max_lines, cfg=None):
     return view.get_lines(max(0, total - max_lines), max_lines)
 
 
+# the most rows a skills/tools list takes in the :agents preview header; the
+# names past it are folded into a "+N more" tail so the conversation keeps
+# most of the pane.
+_DETAIL_ROWS = 3
+_DETAIL_LABEL_WIDTH = 11
+
+
+def _agent_detail_lines(model, skills, tools, width):
+    """the header of the :agents preview: the agent's model, then its active
+    skills and tools, each a labelled row with the names flowed beside the
+    label (see _pack_names). a field with nothing to show is left out."""
+    from cai.screen.ansi import (
+        SGR_BOLD, SGR_CYAN, SGR_DIM_GRAY, SGR_GREEN, SGR_MAGENTA,
+        display_truncate,
+    )
+
+    value_width = max(1, width - _DETAIL_LABEL_WIDTH)
+    lines = []
+
+    def field(label, count, value_rows):
+        head = f"{SGR_CYAN}{label}{SGR_RESET}"
+        used = len(label)
+        if count is not None:
+            tag = f" {count}"
+            head += f"{SGR_DIM_GRAY}{tag}{SGR_RESET}"
+            used += len(tag)
+        head += " " * max(1, _DETAIL_LABEL_WIDTH - used)
+        hidden = 0
+        if len(value_rows) > _DETAIL_ROWS:
+            for row in value_rows[_DETAIL_ROWS:]:
+                for _text, sgr in row:
+                    if sgr == SGR_DIM_GRAY: continue
+                    hidden += 1
+            value_rows = value_rows[:_DETAIL_ROWS]
+        for i, row in enumerate(value_rows):
+            lead = " " * _DETAIL_LABEL_WIDTH
+            if i == 0:
+                lead = head
+            cells = []
+            for text, sgr in row:
+                cells.append(f"{sgr}{text}{SGR_RESET}")
+            lines.append(lead + "".join(cells))
+        if hidden:
+            pad = " " * _DETAIL_LABEL_WIDTH
+            lines.append(f"{pad}{SGR_DIM_GRAY}+{hidden} more{SGR_RESET}")
+
+    if model:
+        field("model", None, [[(display_truncate(model, value_width), SGR_BOLD)]])
+    if skills:
+        field("skills", len(skills), _pack_names(skills, value_width, SGR_MAGENTA))
+    if tools:
+        field("tools", len(tools), _pack_names(tools, value_width, SGR_GREEN))
+    return lines
+
+
 def _open_agents(screen, client, cfg, requests, status=None):
     """open the live sub-agents tree, built solely from the agents sockets. each
     live agent answers get_info (name, model, the ids of its children); the tree
@@ -624,7 +706,18 @@ def _open_agents(screen, client, cfg, requests, status=None):
     from cai.agents_registry import AgentsRegistry
     from cai.screen.ansi import SGR_DIM_GRAY, SGR_RESET
 
+    # the tree is keyed by socket name, and this session's socket keeps the
+    # name it was bound under while :new or a loaded session renames the agent
+    # behind it - so self is found by the name its socket reports, not assumed
+    # to be the socket's own.
     self_name = client.get_info().get("name", "")
+    self_id = self_name
+    for name in AgentsRegistry.list_names():
+        info = _agent_control(name, "get_info")
+        if info is None: continue
+        if info.get("name") != self_name: continue
+        self_id = name
+        break
 
     def _nodes():
         nodes = {}
@@ -636,6 +729,8 @@ def _open_agents(screen, client, cfg, requests, status=None):
             node["parent"] = None
             node["name"] = info.get("name") or name
             node["model"] = info.get("model", "")
+            node["skills"] = info.get("skills") or []
+            node["tools"] = sorted(info.get("tools") or [])
             node["children_ids"] = info.get("children") or []
             node["status"] = "running"
             node["live"] = True
@@ -648,6 +743,8 @@ def _open_agents(screen, client, cfg, requests, status=None):
                 leaf["parent"] = None
                 leaf["name"] = cid
                 leaf["model"] = ""
+                leaf["skills"] = []
+                leaf["tools"] = []
                 leaf["children_ids"] = []
                 leaf["status"] = "done"
                 leaf["live"] = False
@@ -657,7 +754,7 @@ def _open_agents(screen, client, cfg, requests, status=None):
                 child = nodes.get(cid)
                 if child is None: continue
                 child["parent"] = node["id"]
-        root = nodes.get(self_name)
+        root = nodes.get(self_id)
         if root is not None:
             root["status"] = "idle"
             if screen.busy:
@@ -666,31 +763,62 @@ def _open_agents(screen, client, cfg, requests, status=None):
             node["children_count"] = len(node["children_ids"])
         return list(nodes.values())
 
-    def _messages_for(node):
-        # prefer the live transcript over the socket; once an agent finishes its
-        # socket is gone, so fall back to the '<id>.flow' it autosaved (its id is
-        # the flow stem). non-system messages only - the leading composed prompt
-        # is not worth previewing.
-        if node.get("live"):
-            messages = _agent_control(node["id"], "get_messages")
-            if messages is not None:
-                return messages
+    def _flow_for(node):
+        # the '<id>.flow' the agent autosaved (its id is the flow stem), or
+        # None when there is none to read.
         try:
-            payload = SessionsRegistry.read_flow(SessionsRegistry.session_path(node["id"]))
+            return SessionsRegistry.read_flow(SessionsRegistry.session_path(node["id"]))
         except (OSError, ValueError):
             return None
+
+    def _flow_messages(payload):
+        # non-system messages only - the leading composed prompt is not worth
+        # previewing.
         convo = []
         for message in (payload.get("messages") or []):
             if message.get("role") == "system": continue
             convo.append(message)
         return convo
 
+    def _messages_for(node):
+        # prefer the live transcript over the socket; once an agent finishes its
+        # socket is gone, so fall back to its flow.
+        if node.get("live"):
+            messages = _agent_control(node["id"], "get_messages")
+            if messages is not None:
+                return messages
+        payload = _flow_for(node)
+        if payload is None:
+            return None
+        return _flow_messages(payload)
+
     def _preview(node, width, max_lines):
         status = node.get("status", "")
         if not node.get("present", True):
             status = "finished"
-        lines = [status[:width], ""]
-        messages = _messages_for(node)
+        # a live agent told get_info its model, skills and tools (the node
+        # carries them); a finished one is read from the settings its flow
+        # saved, along with its transcript.
+        model = node.get("model", "")
+        skills = node.get("skills") or []
+        tools = node.get("tools") or []
+        messages = None
+        if node.get("live"):
+            messages = _agent_control(node["id"], "get_messages")
+        if messages is None:
+            payload = _flow_for(node)
+            if payload is not None:
+                messages = _flow_messages(payload)
+                settings = payload.get("settings") or {}
+                if not model:
+                    model = settings.get("model") or ""
+                if not skills:
+                    skills = settings.get("skills") or []
+                if not tools:
+                    tools = sorted(settings.get("selected_tools") or [])
+        lines = [status[:width]]
+        lines.extend(_agent_detail_lines(model, skills, tools, width))
+        lines.append("")
         if messages is None:
             lines.append(f"{SGR_DIM_GRAY}no transcript{SGR_RESET}")
             return lines[:max_lines]
@@ -699,7 +827,7 @@ def _open_agents(screen, client, cfg, requests, status=None):
         return lines[:max_lines]
 
     def _stop(name):
-        if name == self_name:
+        if name == self_id:
             return
         try:
             channel = AgentsRegistry.connect(name)
@@ -715,7 +843,7 @@ def _open_agents(screen, client, cfg, requests, status=None):
     # one) returns to the tree, the tree to the conversation.
     while True:
         sel = screen.prompt_agents_overlay(_nodes, _preview, stop_fn=_stop,
-                                           self_id=self_name)
+                                           self_id=self_id)
         if sel is None:
             return
         chosen = None
@@ -725,7 +853,7 @@ def _open_agents(screen, client, cfg, requests, status=None):
             break
         if chosen is None:
             return
-        if chosen["id"] == self_name:
+        if chosen["id"] == self_id:
             return
         limit_fn = None
         if status is not None:
@@ -738,9 +866,19 @@ def _open_agents(screen, client, cfg, requests, status=None):
             return
         view = _AttachView(screen.cols)
         _replay_messages(view, messages, cfg)
+
+        def _flow_status(max_rows, max_cols):
+            # a finished agent has no socket to ask: its panel is what its
+            # flow saved - the model, skills and tools it ran with.
+            payload = _flow_for(chosen)
+            if payload is None:
+                return None
+            return _flow_status_lines(payload, max_rows, max_cols)
+
         while True:
             action = screen.prompt_attach_overlay(view,
-                                                  title=chosen.get("name") or chosen["id"])
+                                                  title=chosen.get("name") or chosen["id"],
+                                                  status_fn=_flow_status)
             if action == "requests":
                 title = chosen.get("name") or chosen["id"]
                 _open_requests(screen, requests, chosen["id"], f"Requests · {title}")

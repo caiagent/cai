@@ -836,3 +836,25 @@ def test_running_subagents_walks_from_the_sessions_own_children(monkeypatch):
 
     assert status._running_subagents(["kid"]) == ["kid", "grandkid"]
     assert status._running_subagents([]) == []
+
+
+def test_agent_detail_lines_show_model_skills_and_tools():
+    from cai.screen.ansi import ansi_strip, display_width
+    from cai.tui.pickers import _agent_detail_lines
+
+    tools = []
+    for i in range(14):
+        tools.append(f"fs__tool_number_{i}")
+    lines = _agent_detail_lines("some-model", ["fs", "python"], tools, 60)
+    plain = []
+    for line in lines:
+        plain.append(ansi_strip(line))
+    assert plain[0] == "model      some-model"
+    assert plain[1] == "skills 2   fs · python"
+    assert plain[2].startswith("tools 14   fs__tool_number_0")
+    # the tools list is capped; the rest is folded into a count.
+    assert plain[-1].strip() == "+8 more"
+    for line in plain:
+        assert display_width(line) <= 60
+    # nothing known (a finished agent with no flow): no header at all.
+    assert _agent_detail_lines("", [], [], 60) == []

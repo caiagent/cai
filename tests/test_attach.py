@@ -87,8 +87,9 @@ class _OverlayScreen:
         self.view = None
 
     def prompt_attach_overlay(self, view, *, title, watch=None, drain_fn=None,
-                              kill_fn=None, ctx_fn=None):
+                              kill_fn=None, ctx_fn=None, status_fn=None):
         self.view = view
+        self.status = status_fn(30, 100)
         self.ctx_before = ctx_fn()
         self._driver.send_submit("two")
         while self._answer not in _plain_text(view) or ctx_fn() == self.ctx_before:
@@ -256,3 +257,73 @@ def test_attach_overlay_pages_with_pgup_and_pgdn(capsys):
 
     tops = _top_rows_after([KEY_PGUP, KEY_PGUP, KEY_PGDN], capsys)
     assert tops == ["line081", "line072", "line081"]
+
+
+def test_attach_overlay_tab_shows_the_status_panel_and_the_next_key_closes_it(capsys):
+    import os
+    import pty
+    import time
+
+    from cai.screen.ansi import KEY_ESC, KEY_TAB
+    from cai.screen.overlays.attach import prompt_attach_overlay
+
+    view = _AttachView(80)
+    for i in range(100):
+        view.write(f"line{i:03d}\n")
+    master, slave = pty.openpty()
+    asked = []
+    seen = []
+
+    def _status(max_rows, max_cols):
+        asked.append((max_rows, max_cols))
+        return ["+--------+", "| PANEL  |", "+--------+"]
+
+    def press():
+        time.sleep(0.3)
+        capsys.readouterr()
+        # Tab opens the panel; 'g','g' close it and still jump to the head;
+        # Tab reopens it and Esc only closes it; the last Esc leaves.
+        for key in [KEY_TAB, "g", "g", KEY_TAB, KEY_ESC]:
+            os.write(master, key.encode())
+            time.sleep(0.3)
+            seen.append(capsys.readouterr().out)
+        os.write(master, KEY_ESC.encode())
+
+    presser = threading.Thread(target=press, daemon=True)
+    presser.start()
+    try:
+        result = prompt_attach_overlay(_TtyScreen(slave, 11, 80), view,
+                                       title="sub", status_fn=_status)
+    finally:
+        presser.join(timeout=5)
+        os.close(master)
+        os.close(slave)
+    assert result is None
+    assert asked[0] == (10, 80)                 # sized to the conversation rows
+    # centred: 3 lines over 10 rows start on row 4, 10 columns in 80 on column 36
+    assert "\x1b[4;36H+--------+" in seen[0]
+    assert "\x1b[5;36H| PANEL  |" in seen[0]
+    assert "PANEL" not in seen[1]               # the first 'g' closed it
+    assert "line000" in seen[2]                 # ... and 'gg' still jumped
+    assert "PANEL" in seen[3]
+    assert "PANEL" not in seen[4]               # Esc closed the panel, not the view
+    assert "line000" in seen[4]
+
+
+def test_agent_status_lines_reads_a_live_agent_over_its_socket(tmp_path, monkeypatch):
+    from cai.tui.status import _agent_status_lines
+
+    sock_path = _patch_registry(tmp_path, monkeypatch)
+    agent = make_agent(api=UsageApi())
+    served = UnixWiredAgent(agent, sock_path(agent.name))
+    thread = threading.Thread(target=served.serve, daemon=True)
+    thread.start()
+    try:
+        lines = _agent_status_lines(agent.name, 30, 100)
+    finally:
+        served.close()
+        thread.join(timeout=2)
+    text = ansi_strip("\n".join(lines))
+    assert "status" in text
+    assert agent.model in text
+    assert _agent_status_lines("no-such-agent", 30, 100) is None

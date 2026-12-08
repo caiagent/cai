@@ -604,6 +604,78 @@ def _status_panel_lines(rows, max_rows, max_cols):
     return lines
 
 
+def _status_lines(info, skills, skill_tools, processes, tools, subagents, paths, user, steer, max_rows, max_cols):
+    """the framed status panel for one agent's state, sized for a viewport of
+    max_rows x max_cols; [] when it is too small to hold the panel. shared by
+    the session's own panel (_StatusPanel) and the attach view's
+    (_agent_status_lines), so both read the same."""
+    width = min(_STATUS_MAX_WIDTH, max_cols - 6)
+    if width < _STATUS_MIN_WIDTH:
+        return []
+    rows = _status_rows(info.get("model", ""),
+                        info.get("cwd", ""),
+                        skills,
+                        skill_tools,
+                        processes,
+                        tools,
+                        subagents,
+                        paths.get("allowed") or [],
+                        paths.get("disallowed") or [],
+                        user,
+                        steer,
+                        width)
+    return _status_panel_lines(rows, max_rows, max_cols)
+
+
+def _agent_status_lines(name, max_rows, max_cols):
+    """the status panel of another live agent (the one the :agents attach view
+    is watching), read over its socket: its model and cwd, skills, tools and
+    the processes behind them, path grants, its own live sub-agents and the
+    steers it holds. None when the agent no longer answers."""
+    info = _agent_control(name, "get_info")
+    if info is None:
+        return None
+    skills = _agent_control(name, "get_selected_skills") or []
+    skill_tools = _agent_control(name, "get_skill_tools") or {}
+    processes = _agent_control(name, "get_tool_processes") or {}
+    tools = sorted(_agent_control(name, "get_selected_tools") or [])
+    paths = _agent_control(name, "get_paths") or {}
+    subagents = []
+    if info.get("children"):
+        subagents = _running_subagents(info.get("children"))
+    return _status_lines(info,
+                         list(skills),
+                         skill_tools,
+                         processes,
+                         tools,
+                         subagents,
+                         paths,
+                         0,
+                         info.get("pending_steer", 0),
+                         max_rows,
+                         max_cols)
+
+
+def _flow_status_lines(payload, max_rows, max_cols):
+    """the status panel of a finished agent, from the settings its flow saved:
+    the model, skills and tools it ran with (the processes, sandboxes and path
+    grants went with the agent)."""
+    settings = payload.get("settings") or {}
+    info = {}
+    info["model"] = settings.get("model") or ""
+    return _status_lines(info,
+                         list(settings.get("skills") or []),
+                         {},
+                         {},
+                         sorted(settings.get("selected_tools") or []),
+                         [],
+                         {},
+                         0,
+                         0,
+                         max_rows,
+                         max_cols)
+
+
 class _StatusPanel:
     """the Tab-toggled status panel: a framed window in the middle of the
     viewport showing the agent's model and cwd, active skills, the MCP servers
@@ -665,22 +737,8 @@ class _StatusPanel:
             subagents = list(self._subagents)
         user, steer = self._pending.counts()
         max_rows, max_cols = self._screen.viewport_size()
-        width = min(_STATUS_MAX_WIDTH, max_cols - 6)
-        lines = []
-        if width >= _STATUS_MIN_WIDTH:
-            rows = _status_rows(info.get("model", ""),
-                                info.get("cwd", ""),
-                                skills,
-                                skill_tools,
-                                processes,
-                                tools,
-                                subagents,
-                                paths.get("allowed") or [],
-                                paths.get("disallowed") or [],
-                                user,
-                                steer,
-                                width)
-            lines = _status_panel_lines(rows, max_rows, max_cols)
+        lines = _status_lines(info, skills, skill_tools, processes, tools,
+                              subagents, paths, user, steer, max_rows, max_cols)
         if not lines:
             self._screen.remove_widget("status")
             return

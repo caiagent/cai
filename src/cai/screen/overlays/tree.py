@@ -27,7 +27,7 @@ from ..ansi import (
     SGR_BOLD_AZURE,
     KEY_ESC, KEY_ENTER, KEY_CTRL_C,
     KEY_CTRL_D, KEY_CTRL_K, KEY_CTRL_U, KEY_UP, KEY_DOWN,
-    KEY_PGUP, KEY_PGDN,
+    KEY_PGUP, KEY_PGDN, KEY_TAB,
 )
 from ..input import parse_mouse
 from .frame import OverlayFrame
@@ -128,7 +128,9 @@ def prompt_tree_overlay(screen,
                         preview_fn,
                         color_fn=None,
                         is_self_fn=None,
+                        self_marker='',
                         action_fn=None,
+                        toggle_fn=None,
                         flatten_fn=_flatten_tree,
                         filter_fn=None,
                         preview_from_top=False,
@@ -138,8 +140,10 @@ def prompt_tree_overlay(screen,
     'parent'); it is re-called every ~0.5s. label_fn(node) -> row text (no
     connectors); preview_fn(node, width, max_lines) -> preview lines; color_fn
     (node) -> an SGR color for the row (optional); is_self_fn(node) -> True for
-    the 'you are here' node, drawn bold/azure (optional); action_fn(id) runs on
-    Ctrl-K (optional). returns the selected node id on Enter, or None on cancel.
+    the 'you are here' node, drawn bold/azure (optional); self_marker is a
+    glyph put in a gutter left of that node's row, the other rows indented to
+    match (optional, default none); action_fn(id) runs on
+    Ctrl-K and toggle_fn(id) on Tab (both optional). returns the selected node id on Enter, or None on cancel.
     a node that disappears from a later fetch is retained with node['present'] =
     False so the tree stays stable - render it accordingly in your callbacks.
     flatten_fn picks the row layout: the default nests every child; _flatten_history
@@ -206,7 +210,12 @@ def prompt_tree_overlay(screen,
         flat = flatten_fn(ordered)
         labels = []
         for node, connector in flat:
-            labels.append(f"{connector}{label_fn(node)}")
+            gutter = ''
+            if self_marker and is_self_fn is not None:
+                gutter = ' ' * (len(self_marker) + 1)
+                if is_self_fn(node):
+                    gutter = f"{self_marker} "
+            labels.append(f"{gutter}{connector}{label_fn(node)}")
         filtered = _filter_and_sort(labels, '')
 
     def _selected_id():
@@ -370,6 +379,15 @@ def prompt_tree_overlay(screen,
                     nid = _selected_id()
                     if nid is not None:
                         action_fn(nid)
+                        _refresh_data(purge=True)
+                _redraw()
+                continue
+
+            if key == KEY_TAB:
+                if toggle_fn is not None:
+                    nid = _selected_id()
+                    if nid is not None:
+                        toggle_fn(nid)
                         _refresh_data(purge=True)
                 _redraw()
                 continue

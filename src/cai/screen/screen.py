@@ -1234,12 +1234,13 @@ class Screen:
             self.pop_focus()
 
     def prompt_attach_overlay(self, view, *, title, watch=None, drain_fn=None,
-                              kill_fn=None, ctx_fn=None):
+                              kill_fn=None, ctx_fn=None, status_fn=None):
         """live read-only mirror of another agent's conversation (see
         overlays/attach.py). view holds the rendered lines; watch is the
         socket carrying the agent's event broadcast and drain_fn appends
         what it receives; kill_fn() interrupts the agent on Ctrl-K; ctx_fn()
-        is the agent's context readout for the status row."""
+        is the agent's context readout for the status row; status_fn(max_rows,
+        max_cols) is its status panel, toggled on Tab."""
         from .overlays.attach import prompt_attach_overlay
 
         self.push_focus('attach')
@@ -1250,7 +1251,8 @@ class Screen:
                                          watch=watch,
                                          drain_fn=drain_fn,
                                          kill_fn=kill_fn,
-                                         ctx_fn=ctx_fn)
+                                         ctx_fn=ctx_fn,
+                                         status_fn=status_fn)
         finally:
             self.pop_focus()
 
