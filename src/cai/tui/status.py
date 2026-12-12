@@ -312,7 +312,7 @@ def _running_subagents(children):
         seen.add(child_id)
         info = infos.get(child_id)
         if info is None: continue
-        running.append(info.get("name") or child_id)
+        running.append(info.get("display_name") or info.get("name") or child_id)
         pending.extend(info.get("children") or [])
     return running
 
@@ -607,8 +607,8 @@ def _status_panel_lines(rows, max_rows, max_cols):
 def _status_lines(info, skills, skill_tools, processes, tools, subagents, paths, user, steer, max_rows, max_cols):
     """the framed status panel for one agent's state, sized for a viewport of
     max_rows x max_cols; [] when it is too small to hold the panel. shared by
-    the session's own panel (_StatusPanel) and the attach view's
-    (_agent_status_lines), so both read the same."""
+    a tab's panel (_StatusPanel) and a finished agent's (_flow_status_lines),
+    so both read the same."""
     width = min(_STATUS_MAX_WIDTH, max_cols - 6)
     if width < _STATUS_MIN_WIDTH:
         return []
@@ -625,35 +625,6 @@ def _status_lines(info, skills, skill_tools, processes, tools, subagents, paths,
                         steer,
                         width)
     return _status_panel_lines(rows, max_rows, max_cols)
-
-
-def _agent_status_lines(name, max_rows, max_cols):
-    """the status panel of another live agent (the one the :agents attach view
-    is watching), read over its socket: its model and cwd, skills, tools and
-    the processes behind them, path grants, its own live sub-agents and the
-    steers it holds. None when the agent no longer answers."""
-    info = _agent_control(name, "get_info")
-    if info is None:
-        return None
-    skills = _agent_control(name, "get_selected_skills") or []
-    skill_tools = _agent_control(name, "get_skill_tools") or {}
-    processes = _agent_control(name, "get_tool_processes") or {}
-    tools = sorted(_agent_control(name, "get_selected_tools") or [])
-    paths = _agent_control(name, "get_paths") or {}
-    subagents = []
-    if info.get("children"):
-        subagents = _running_subagents(info.get("children"))
-    return _status_lines(info,
-                         list(skills),
-                         skill_tools,
-                         processes,
-                         tools,
-                         subagents,
-                         paths,
-                         0,
-                         info.get("pending_steer", 0),
-                         max_rows,
-                         max_cols)
 
 
 def _flow_status_lines(payload, max_rows, max_cols):
@@ -759,12 +730,15 @@ class _PollLoop(threading.Thread):
     every _AGENTS_REFRESH seconds: the steer count into the 'pending' chip,
     and the live sub-agents (walked over the agents sockets) into the
     'agents' chips and the status panel, which is repainted while visible,
+    the tab's label (handed to `tab`, then the tab line is repainted),
     and the agent's unreported errors (a tool that failed to load on a
     session load or a selection applied between turns) onto the screen."""
 
-    def __init__(self, screen, client, stop, pending, agent_chips, status_panel, tabs=None):
+    def __init__(self, screen, client, stop, pending, agent_chips, status_panel, tabs=None,
+                 tab=None):
         super().__init__(daemon=True, name="cai-tui-poll")
         self._tabs = tabs
+        self._tab = tab
         self._screen = screen
         self._client = client
         self._stop_event = stop
@@ -774,10 +748,18 @@ class _PollLoop(threading.Thread):
 
     def run(self):
         while not self._stop_event.wait(_AGENTS_REFRESH):
-            if self._tabs is not None:
-                self._tabs.refresh_bar()
             try:
                 info = self._client.get_info()
+            except OSError:
+                info = None
+            # this tab's label first, so the tab line painted next has it.
+            if self._tab is not None and info is not None:
+                self._tab.note_info(info)
+            if self._tabs is not None:
+                self._tabs.refresh_bar()
+            if info is None:
+                continue
+            try:
                 # the error queue is shared by every tab's agent (it lives on
                 # the env): only the tab in front drains it, so an error is
                 # never written into a conversation nobody is looking at.

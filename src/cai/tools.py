@@ -905,7 +905,7 @@ class ToolsRegistry:
 
     def get(self, name):
         """the original tool behind `name`, for re-registering it elsewhere (a
-        sub-agent inheriting a parent's tool): the callable for a function tool,
+        clone carrying its source's tool over): the callable for a function tool,
         or the '<mcp>__<tool>' name string for an MCP tool. None if unknown."""
         entry = self._dispatch.get(name)
         if entry is None:

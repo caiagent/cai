@@ -15,7 +15,23 @@ Two stream modes ride the same flags: --tail follows a live served agent's
 conversation read-only over its unix socket (cai.tail), and --watch runs the
 prompt as a one-shot agent each time piped stdin settles (cai.watch).
 
---system-one skips the agent entirely: the prompt is one typed question for a
+--headless ID runs no turn of its own: it serves one agent headless on its unix
+socket until it is killed, driven entirely over the wire (cai.headless).
+
+--attach ID opens the TUI on an agent that is already being served, without
+launching one of its own; bare --attach picks the agent from the :agents view,
+as bare --tail does.
+
+An agent is always pointed at by its id - --headless, --attach, --tail and
+--child-of all take one. --name is a label, never a way to reach an agent.
+
+A one-shot run serves its agent on a socket too, for as long as it runs: that
+is what lets it launch sub-agents, and what lets a TUI attach to watch it.
+
+--name TEXT gives the agent a display name: what the tab line, :agents and
+:sessions call it, saved in its session file. Its id is not changed.
+
+`cai decide` runs no agent at all: the prompt is one typed question for a
 System One decision model (cai.api.SystemOneApi, model from the config's
 `system_one_model`), piped stdin or --file is the state it judges, and the
 answer prints as one line - the value, a tab, the confidence. --choice / --score
@@ -192,6 +208,73 @@ def _add_python_subparser(sub):
                     "(created first if needed).")
 
 
+def _add_decide_subparser(sub):
+    """`cai decide` - ask a System One decision model one typed question; no
+    agent runs. the flags it shares with the top level (the question, the
+    state, the endpoint) keep the top level's names and meanings, and are
+    left unset here unless given (SUPPRESS), so one given before `decide`
+    still counts."""
+    decide_parser = sub.add_parser(
+        "decide",
+        help="ask a System One decision model one typed question, then exit.",
+        description="ask a System One decision model (config `system_one_model`) "
+                    "one typed question instead of running an agent: the prompt "
+                    "is the question, piped stdin or --file is the state it "
+                    "judges. prints the answer, a tab, and the confidence. "
+                    "neither --choice nor --score: a yes/no question, answered "
+                    "with its probability.",
+        epilog="examples:  git diff | cai decide -- is this change risky?    "
+               "cai decide --file log.txt --choice ok warn fail -- how did it go?")
+    decide_parser.add_argument("-p", "--prompt",
+                               default=argparse.SUPPRESS,
+                               help="the question (or pass it after '--')")
+    decide_parser.add_argument("--choice",
+                               nargs="+",
+                               default=None,
+                               metavar="NAME[=DESCRIPTION]",
+                               help="pick one of these named options (a choice "
+                                    "question); '=' adds the option's description")
+    decide_parser.add_argument("--score",
+                               nargs="+",
+                               default=None,
+                               metavar="LEVEL",
+                               help="rate on this ordered scale, lowest level "
+                                    "first (a score question); each item "
+                                    "describes its level")
+    decide_parser.add_argument("--file",
+                               default=argparse.SUPPRESS,
+                               metavar="PATH",
+                               help="the state to judge (default: piped stdin)")
+    decide_parser.add_argument("--line-by-line",
+                               action="store_true",
+                               default=argparse.SUPPRESS,
+                               help="ask the question of each line of the input "
+                                    "and print the answers in input order")
+    decide_parser.add_argument("--cores",
+                               type=int,
+                               default=argparse.SUPPRESS,
+                               metavar="NUM",
+                               help="with --line-by-line: how many questions are "
+                                    "asked in parallel (default 1)")
+    decide_parser.add_argument("--cwd",
+                               default=argparse.SUPPRESS,
+                               metavar="DIR",
+                               help="run from this directory, so --file is "
+                                    "relative to it")
+    decide_parser.add_argument("--model",
+                               default=argparse.SUPPRESS,
+                               help="decision model id (default: the "
+                                    "`system_one_model` field in config.json)")
+    decide_parser.add_argument("--base-url",
+                               default=argparse.SUPPRESS,
+                               metavar="URL",
+                               help="System One API base URL for this run only")
+    decide_parser.add_argument("--api-key",
+                               default=argparse.SUPPRESS,
+                               metavar="KEY",
+                               help="System One API key for this run only")
+
+
 def _add_completion_subparser(sub):
     """`cai completion` - set up shell tab completion (see cai.completion)."""
     completion_parser = sub.add_parser(
@@ -312,15 +395,20 @@ def build_parser():
     parser.add_argument("--reasoning-effort",
                         default=None,
                         metavar="LEVEL",
-                        help="reasoning effort (e.g. low/medium/high), provider-dependent")
+                        help="reasoning effort (e.g. low/medium/high), provider-dependent "
+                             "(default: `reasoning_effort` in config.json or "
+                             "cai.settings, else none is sent)")
     parser.add_argument("--temperature",
                         type=float,
                         default=None,
-                        help="sampling temperature")
+                        help="sampling temperature (default: `temperature` in "
+                             "config.json or cai.settings, else none is sent)")
     parser.add_argument("--max-steps",
                         type=int,
                         default=None,
-                        help="max agentic turns before giving up")
+                        help="max agentic turns before giving up (default: "
+                             "`max_steps` in config.json or cai.settings, else "
+                             "no limit)")
     parser.add_argument("--strict-format",
                         default=None,
                         metavar="FORMAT",
@@ -330,11 +418,54 @@ def build_parser():
                                    nargs="?",
                                    const="",
                                    default=None,
-                                   metavar="AGENT",
+                                   metavar="ID",
                                    help="follow a live served agent's conversation "
-                                        "read-only (bare --tail picks one with fzf), "
+                                        "read-only (bare --tail picks one from the :agents "
+                                        "view, as bare --attach does), "
                                         "then exit")
     tail_arg.completer = _agent_completer
+    parser.add_argument("--headless",
+                        nargs="?",
+                        const="",
+                        default=None,
+                        metavar="ID",
+                        help="serve one agent headless on its own socket "
+                             "(~/.config/cai/agents/ID.sock; bare --headless "
+                             "generates an id) until it is killed; clients "
+                             "drive it over the wire")
+    attach_arg = parser.add_argument("--attach",
+                                     nargs="?",
+                                     const="",
+                                     default=None,
+                                     metavar="ID",
+                                     help="open the TUI attached to a served "
+                                          "agent, launching none of its own; "
+                                          "quitting only detaches (bare "
+                                          "--attach picks one from the :agents "
+                                          "view, and exits if none is picked)")
+    attach_arg.completer = _agent_completer
+    parser.add_argument("--name",
+                        default=None,
+                        metavar="TEXT",
+                        help="a display name for the agent: shown on the tab "
+                             "line, in :agents and in :sessions, and saved in "
+                             "its session file (its id and socket do not "
+                             "change; :name sets it later)")
+    parser.add_argument("--child-of",
+                        default=None,
+                        metavar="ID",
+                        help="with --headless: serve as a sub-agent of the "
+                             "agent whose id is ID - exit when that agent is "
+                             "gone, and take exactly the --tool/--skill/"
+                             "--system-prompt given (no SYSTEM.md, no "
+                             "cai.settings activations). what launch_agent "
+                             "passes")
+    parser.add_argument("--scratch",
+                        default=None,
+                        metavar="DIR",
+                        help="with --headless: use DIR as the scratch directory "
+                             "instead of creating one; it is never deleted by "
+                             "this agent (a sub-agent shares its parent's)")
     parser.add_argument("--watch",
                         action="store_true",
                         help="watch piped stdin: each time the stream settles, run "
@@ -364,26 +495,6 @@ def build_parser():
                         help="how many agents run in parallel (default 1): "
                              "--line-by-line workers, or in-flight --watch runs "
                              "(spawning past the limit kills the oldest)")
-    parser.add_argument("--system-one",
-                        action="store_true",
-                        help="ask a System One decision model (config "
-                             "`system_one_model`) one typed question instead of "
-                             "running an agent: the prompt is the question, "
-                             "piped stdin or --file is the state; prints the "
-                             "answer, a tab, and the confidence")
-    parser.add_argument("--choice",
-                        nargs="+",
-                        default=None,
-                        metavar="NAME[=DESCRIPTION]",
-                        help="--system-one: pick one of these named options "
-                             "(a choice question); '=' adds the option's description")
-    parser.add_argument("--score",
-                        nargs="+",
-                        default=None,
-                        metavar="LEVEL",
-                        help="--system-one: rate on this ordered scale, lowest "
-                             "level first (a score question); each item describes "
-                             "its level")
 
     # subcommands. the prompt is pulled out before argparse (see _split_dashdash)
     # so the top level keeps no free positional that would clash with these.
@@ -391,6 +502,7 @@ def build_parser():
     _add_extend_subparser(sub)
     _add_python_subparser(sub)
     _add_completion_subparser(sub)
+    _add_decide_subparser(sub)
     return parser
 
 
@@ -521,7 +633,7 @@ class SystemOneRun:
 
 
 def _run_system_one(args, prompt, parser):
-    """the --system-one mode: one question, built from the flags, asked of the
+    """`cai decide`: one question, built from the flags, asked of the
     state - every input line in turn under --line-by-line (lines.run schedules
     the calls, --cores at a time), else the whole of --file or piped stdin.
     the call is cai.decide's; its model and api are resolved once, up front,
@@ -624,17 +736,52 @@ def _diag_tool_call(tool_name, tool_args):
     sys.stderr.flush()
 
 
-def _drive(run, show_reasoning=True):
+def _serve_run(run):
+    """serve a one-shot run's agent on its socket for as long as it runs: it
+    shows in :agents, a TUI can attach to it, and - being served - it can
+    launch sub-agents (cai.subagent), which follow their parent over that
+    socket. the agent keeps its own UI: its human is at this terminal.
+    returns the server to close when the run is over, or None when the socket
+    could not be bound (the run then goes on unserved)."""
+    import threading
+
+    from cai.wired_agent import UnixWiredAgent
+
+    try:
+        server = UnixWiredAgent(run.agent, keep_ui=True)
+    except OSError as e:
+        _diag(f"[not served on a socket: {e}]")
+        return None
+    threading.Thread(target=server.serve, daemon=True, name="cai-run-serve").start()
+    return server
+
+
+def _drive_served(run, show_reasoning=True):
+    """_drive, with the run's agent served on its socket meanwhile."""
+    server = _serve_run(run)
+    if server is None:
+        return _drive(run, show_reasoning=show_reasoning)
+    try:
+        return _drive(run, show_reasoning=show_reasoning, wired=server.wired)
+    finally:
+        server.close()
+
+
+def _drive(run, show_reasoning=True, wired=None):
     """consume the run, routing output, and print the final answer. returns the
     process exit code. a run that fails for good (ApiError after the loop's
     retries, or an LLMError like max_steps / strict-format exhaustion) prints
-    one error line to stderr and exits 1 - never a silent empty answer."""
+    one error line to stderr and exits 1 - never a silent empty answer.
+    `wired` is the WiredAgent the run's agent is served by (_serve_run): each
+    event and the final answer are relayed to the clients attached there."""
     from cai.api import ApiError
     from cai.events import EventType
     from cai.llm import LLMError
 
     try:
         for event in run:
+            if wired is not None:
+                wired.relay_event(event)
             if event.type == EventType.CONTENT:
                 _stream_out(event.text or "")
             elif event.type == EventType.REASONING:
@@ -657,6 +804,8 @@ def _drive(run, show_reasoning=True):
         return 1
 
     content = run.text
+    if wired is not None:
+        wired.relay_result(content)
     if run.stream and _STDOUT_TTY:
         # the live stream already wrote the answer to stdout; just end the line.
         sys.stdout.write("\n")
@@ -726,6 +875,53 @@ def main(argv=None):
     if args.tail is not None:
         from cai import tail
         return tail.run(args.tail)
+    # `cai decide` is a subcommand in name only: it shares the bootstrap
+    # below (config, --cwd, the prompt) with a one-shot run.
+    deciding = args.command == "decide"
+
+    # --headless preconditions: a headless mode with no input of its own - every
+    # prompt arrives over its socket.
+    if args.headless is not None:
+        if args.interactive or args.continue_session or args.sessions:
+            parser.error("--headless cannot combine with -i/--continue/--sessions")
+        if args.watch or args.line_by_line or deciding:
+            parser.error("--headless cannot combine with --watch/--line-by-line/decide")
+        if args.prompt is not None or dashdash_prompt is not None:
+            parser.error("--headless takes no prompt: submit it over the agent's socket")
+        if args.file is not None or args.strict_format is not None:
+            parser.error("--headless cannot combine with --file/--strict-format")
+    elif args.child_of is not None or args.scratch is not None:
+        parser.error("--child-of and --scratch only apply to --headless")
+
+    # --attach preconditions: the TUI as a client of an agent that exists
+    # already, so nothing that would shape or start one applies.
+    if args.attach is not None:
+        if args.headless is not None:
+            parser.error("--attach cannot combine with --headless")
+        if args.continue_session or args.sessions:
+            parser.error("--attach cannot combine with --continue/--sessions")
+        if args.watch or args.line_by_line or deciding:
+            parser.error("--attach cannot combine with --watch/--line-by-line/decide")
+        if args.prompt is not None or dashdash_prompt is not None:
+            parser.error("--attach takes no prompt: type it once attached")
+        if args.file is not None or args.strict_format is not None:
+            parser.error("--attach cannot combine with --file/--strict-format")
+        if args.model or args.tool or args.skill or args.system_prompt is not None:
+            parser.error("--attach cannot combine with --model/--tool/--skill/"
+                         "--system-prompt: the agent already exists")
+
+    # --name preconditions: it names the one agent this run launches.
+    if args.name is not None:
+        if not args.name.strip():
+            parser.error("--name needs some text")
+        if args.attach is not None:
+            parser.error("--name cannot combine with --attach: the agent already "
+                         "exists (name it with :name once attached)")
+        if args.watch or args.line_by_line:
+            parser.error("--name cannot combine with --watch/--line-by-line: "
+                         "they launch an agent per trigger")
+        if deciding:
+            parser.error("--name cannot combine with decide: it runs no agent")
 
     # --watch preconditions, checked before any bootstrap so a bad invocation
     # fails fast: it is a headless stdin-driven mode, and the prompt IS the
@@ -756,24 +952,22 @@ def main(argv=None):
         if args.cores < 1:
             parser.error("--cores must be >= 1")
 
-    # --system-one preconditions, same early-fail treatment: a headless mode
+    # `cai decide` preconditions, same early-fail treatment: a headless mode
     # whose prompt IS the question and whose input IS the state.
-    if args.system_one:
+    if deciding:
         if args.interactive or args.continue_session or args.sessions:
-            parser.error("--system-one cannot combine with -i/--continue/--sessions")
+            parser.error("decide cannot combine with -i/--continue/--sessions")
         if args.watch:
-            parser.error("--system-one cannot combine with --watch")
+            parser.error("decide cannot combine with --watch")
         if args.prompt is None and dashdash_prompt is None:
-            parser.error("--system-one needs a question (-p/--prompt or after '--')")
+            parser.error("decide needs a question (-p/--prompt or after '--')")
         if args.choice is not None and args.score is not None:
             parser.error("--choice and --score are mutually exclusive")
         if args.score is not None and len(args.score) < 2:
             parser.error("--score needs at least two levels")
         if args.file is None and sys.stdin.isatty():
-            parser.error("--system-one reads --file or piped stdin as the state, "
+            parser.error("decide reads --file or piped stdin as the state, "
                          "but stdin is a terminal and no --file was given")
-    elif args.choice is not None or args.score is not None:
-        parser.error("--choice/--score only apply with --system-one")
 
     # --cwd: move the whole process before any config/file/tool work, so --file,
     # the fs tool sandbox (which resolves against os.getcwd()) and every other
@@ -810,8 +1004,14 @@ def main(argv=None):
     # --base-url / --api-key: registered before the first load_config /
     # load_api_key call so every consumer in the process - this bootstrap, the
     # TUI's models registry, sub-agents falling back to config - sees them.
-    config.set_override("base_url", args.base_url)
-    config.set_override("api_key", args.api_key)
+    # CAI_BASE_URL / CAI_API_KEY are the same two overrides handed over in the
+    # environment - how launch_agent gives a child process its parent's
+    # endpoint without the key showing in a process listing. popped, so no
+    # tool process this one spawns inherits the key.
+    env_base_url = os.environ.pop("CAI_BASE_URL", None)
+    env_api_key = os.environ.pop("CAI_API_KEY", None)
+    config.set_override("base_url", args.base_url or env_base_url)
+    config.set_override("api_key", args.api_key or env_api_key)
 
     try:
         cfg = config.load_config()
@@ -821,9 +1021,30 @@ def main(argv=None):
         return 1
 
     prompt = _resolve_prompt(args, dashdash_prompt, parser)
-    if args.system_one:
+    if deciding:
         return _run_system_one(args, prompt, parser)
     system_prompt = _resolve_system_prompt(args, parser)
+
+    if args.headless is not None:
+        from cai import headless
+        if args.child_of is not None:
+            # a sub-agent's prompt is exactly what its parent composed.
+            system_prompt = args.system_prompt
+        return headless.run(args.headless or None,
+                            display_name=args.name,
+                            model=args.model,
+                            system_prompt=system_prompt,
+                            tools=args.tool,
+                            skills=args.skill,
+                            reasoning_effort=args.reasoning_effort,
+                            temperature=args.temperature,
+                            max_steps=args.max_steps,
+                            child_of=args.child_of,
+                            scratch=args.scratch)
+
+    if args.attach is not None:
+        from cai import tui
+        return tui.run(attach=args.attach)
 
     # resume flags. --continue resolves the most recent saved session up front;
     # --sessions defers the choice to a picker shown once the TUI is up. both
@@ -862,7 +1083,8 @@ def main(argv=None):
                        max_steps=args.max_steps,
                        resume_path=resume_path,
                        pick_session=pick_session,
-                       initial_prompt=prompt)
+                       initial_prompt=prompt,
+                       display_name=args.name)
 
     model = args.model or cfg.model
     try:
@@ -880,7 +1102,7 @@ def main(argv=None):
 
     def _driver(run):
         # the settings flag the TUI honors gates the headless stream too.
-        return _drive(run, show_reasoning=env.settings.show_reasoning)
+        return _drive_served(run, show_reasoning=env.settings.show_reasoning)
 
     def _spawn(messages):
         return Run(messages,
@@ -897,7 +1119,8 @@ def main(argv=None):
                    max_steps=args.max_steps,
                    tool_result_max_chars=env.settings.tool_result_max_chars,
                    stream=not args.non_streaming,
-                   strict_format=args.strict_format)
+                   strict_format=args.strict_format,
+                   display_name=args.name)
 
     if args.watch:
         from cai import watch

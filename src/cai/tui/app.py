@@ -5,13 +5,15 @@ import signal
 import sys
 import threading
 
+from cai.agents_registry import AgentsRegistry
 from cai.environment import Environment
 from cai.screen import Screen
 from cai import sessions_index
 from cai import theme
-from cai.session import SessionsRegistry
+from cai.session import autosave_hooks as session_autosave_hooks
 from cai.tui.status import _DEFAULT_CONTEXT_SIZE, _show_agent_errors
-from cai.tui.pickers import _load_session, _open_sessions
+from cai.tui.pickers import _load_session, _open_sessions, _pick_agent
+from cai.tui.transcript import _replay_messages
 from cai.tui.commands import (
     _SESSION_COMMANDS,
     _arg_command_names,
@@ -44,9 +46,19 @@ def run(*,
         max_steps=None,
         resume_path=None,
         pick_session=False,
-        initial_prompt=None):
+        initial_prompt=None,
+        attach=None,
+        display_name=None):
     """launch the interactive TUI around a fresh in-process Agent. blocks until
     the user quits (:q, Ctrl-C, or EOF). returns the process exit code.
+
+    attach (`cai --attach`) opens the TUI on an agent that is already being
+    served instead, launching none: the id of the agent, or '' to pick it
+    from the :agents view first (picking none ends the TUI at once). quitting
+    then only detaches - the agent is not this process's to close.
+
+    display_name (`cai --name`) is what the agent is called - the one
+    launched here, or the session resumed in its place.
 
     resume_path loads that saved session at startup (--continue); pick_session
     opens the :sessions picker at startup (--sessions). either resumes the chosen
@@ -72,50 +84,31 @@ def run(*,
     tools = Environment.merge_activations(tools, env.settings.tools)
 
     # autosave: persist the session to <name>.flow on every conversation
-    # mutation, driven solely by hooks - AFTER_RUN (the final answer landed) and
-    # MESSAGES_MUTATED (tool results appended mid-run, plus out-of-run edits like
-    # a :history fork) together cover every change a run makes (a no-tool turn
-    # ends in AFTER_RUN; a tool step appends results and fires MESSAGES_MUTATED).
-    # loading a session fires MESSAGES_LOADED, not MESSAGES_MUTATED, so a plain
-    # load - whose messages came straight off disk - is not written back and does
-    # not bump the file's mtime. the agent comes through ctx.data, and the hook
-    # runs on the worker thread mid-run, so it sees a consistent conversation and
-    # never races the main thread.
-    def _autosave(ctx):
-        if not env.settings.auto_save_sessions: return
-        saved = (ctx.data or {}).get("agent")
-
-        if saved is None: return
-        if not SessionsRegistry.has_real_messages(saved.get_messages()): return
-
-        try:
-            saved.save()
-            SessionsRegistry.prune(env.settings.max_sessions_mb)
-        except OSError:
-            pass
-
-    autosave_hooks = []
-    autosave_hooks.append((HookEvent.AFTER_RUN, _autosave))
-    autosave_hooks.append((HookEvent.MESSAGES_MUTATED, _autosave))
+    # mutation, driven solely by hooks (see cai.session.autosave_hooks).
+    autosave_hooks = session_autosave_hooks(env.settings)
 
     # the :requests view: the loop keeps no record of its HTTP requests, it
-    # only announces them - this hook is what remembers the recent ones. a
-    # cloned tab's agent and every sub-agent inherit the hook, so one store
-    # holds them all.
+    # only announces them - this hook is what remembers the recent ones.
+    # every agent this TUI launches (a new tab, a clone, a loaded session)
+    # carries the hook, so one store holds them all; a sub-agent is a process
+    # of its own and is not among them.
     requests = RequestStore(env.settings)
     request_hooks = []
     request_hooks.append((HookEvent.AFTER_REQUEST, requests.on_request))
 
-    agent = Agent(model=model,
-                  env=env,
-                  system_prompt=system_prompt,
-                  tools=tools or [],
-                  skills=skills or [],
-                  hooks=autosave_hooks + request_hooks,
-                  reasoning_effort=reasoning_effort,
-                  temperature=temperature,
-                  max_steps=max_steps,
-                  tool_result_max_chars=env.settings.tool_result_max_chars)
+    agent = None
+    if attach is None:
+        agent = Agent(display_name=display_name,
+                      model=model,
+                      env=env,
+                      system_prompt=system_prompt,
+                      tools=tools or [],
+                      skills=skills or [],
+                      hooks=autosave_hooks + request_hooks,
+                      reasoning_effort=reasoning_effort,
+                      temperature=temperature,
+                      max_steps=max_steps,
+                      tool_result_max_chars=env.settings.tool_result_max_chars)
 
     from cai.api import OpenAiApi
     cfg = config.load_config()
@@ -134,12 +127,22 @@ def run(*,
     for name, _help in palette:
         completions[name] = []
     shared = _Shared(env, registry, fallback_limit, palette, tuple(arg_commands), completions,
-                     requests)
+                     requests, hooks=autosave_hooks + request_hooks)
     index = _command_index(_COMMANDS)
 
     tabs = _Tabs()
     try:
-        tab = _Tab(agent, shared, tabs)
+        if agent is not None:
+            tab = _Tab.serving(agent, shared, tabs)
+        else:
+            if not attach:
+                attach = _pick_agent(env.settings, requests)
+                if attach is None:
+                    return 0
+            tab = _Tab(AgentsRegistry.sock_path(attach), shared, tabs)
+    except (ConnectionError, FileNotFoundError):
+        print(f"cai: --attach {attach!r}: no agent of that id is being served", file=sys.stderr)
+        return 1
     except OSError as e:
         # no keyboard to drive the TUI from (-i forced on a run with neither a
         # terminal on stdin nor a /dev/tty): say so instead of tracing back.
@@ -176,8 +179,16 @@ def run(*,
     except ValueError as e:
         screen.write(f"[theme: {e}]\n", kind=Screen.META, block=True)
 
-    screen.write(f"cai — model {tab.model}. i to type; :q to quit; Tab for status.\n",
-                 kind=Screen.META, block=True)
+    if agent is None:
+        # an agent that was running before this TUI came: show where it is.
+        _replay_messages(screen, client.get_messages(), env.settings)
+        status.set_tokens(client.get_info().get("tokens", 0))
+        screen.write(f"cai — attached to {attach}, model {tab.model}. "
+                     f"i to type; :q detaches, the agent runs on.\n",
+                     kind=Screen.META, block=True)
+    else:
+        screen.write(f"cai — model {tab.model}. i to type; :q to quit; Tab for status.\n",
+                     kind=Screen.META, block=True)
     # what failed to load before the TUI attached, then the poll loop takes over.
     _show_agent_errors(screen, client)
     tab.poll_loop.start()
@@ -188,6 +199,11 @@ def run(*,
         _load_session(screen, client, status, resume_path, env.settings)
     elif pick_session:
         _open_sessions(screen, client, status, env.settings)
+    if display_name and (resume_path or pick_session):
+        # the tab is on the resumed session's agent now, not the one built
+        # above: the name given on the command line is for it.
+        client.set_display_name(display_name)
+        tab.note_info(client.get_info())
 
     # a prompt passed on the command line with -i: hand it to the worker as the
     # first turn. the worker echoes the USER event and streams the answer just
@@ -215,6 +231,11 @@ def run(*,
             if cmd is not None:
                 if _dispatch(index, tabs, cmd):
                     break
+                continue
+            if tab.worker.lost:
+                if user_input.strip():
+                    screen.write("[the agent is gone — :q closes this tab]\n",
+                                 kind=Screen.META, block=True)
                 continue
             # '!text' steers the in-flight run; with nothing running it is just
             # an ordinary prompt with the bang stripped.

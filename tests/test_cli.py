@@ -88,7 +88,7 @@ def test_diag_tool_call_renders_long_args_as_a_block(monkeypatch, capsys):
 
 
 # --------------------------------------------------------------------------
-# --system-one
+# cai decide (the System One question)
 # --------------------------------------------------------------------------
 
 import cai.api as api
@@ -165,30 +165,30 @@ def _flags(**values):
 
 def test_system_one_needs_a_question():
     with pytest.raises(SystemExit):
-        cli.main(["--system-one"])
+        cli.main(["decide"])
 
 
 def test_system_one_rejects_interactive():
     with pytest.raises(SystemExit):
-        cli.main(["--system-one", "-i", "-p", "x"])
+        cli.main(["-i", "decide", "-p", "x"])
 
 
 def test_system_one_rejects_watch():
     with pytest.raises(SystemExit):
-        cli.main(["--system-one", "--watch", "-p", "x"])
+        cli.main(["--watch", "decide", "-p", "x"])
 
 
 def test_choice_and_score_are_exclusive():
     with pytest.raises(SystemExit):
-        cli.main(["--system-one", "--choice", "a", "b", "--score", "x", "y", "-p", "q"])
+        cli.main(["decide", "--choice", "a", "b", "--score", "x", "y", "-p", "q"])
 
 
 def test_score_needs_two_levels():
     with pytest.raises(SystemExit):
-        cli.main(["--system-one", "--score", "only", "-p", "q"])
+        cli.main(["decide", "--score", "only", "-p", "q"])
 
 
-def test_choice_without_system_one_is_an_error():
+def test_choice_outside_decide_is_an_error():
     with pytest.raises(SystemExit):
         cli.main(["--choice", "a", "b", "-p", "q"])
 
@@ -230,7 +230,7 @@ def test_system_one_one_shot_over_stdin(tmp_path, monkeypatch, capsys):
     def reply(state):
         return {"type": "noul", "noul": 0.92}
     post = _install_system_one(tmp_path, monkeypatch, reply, stdin="rm -rf /\n")
-    assert cli.main(["--system-one", "--", "is", "this", "dangerous?"]) == 0
+    assert cli.main(["decide", "--", "is", "this", "dangerous?"]) == 0
     assert capsys.readouterr().out == "0.92\n"
     assert post.calls[-1]['url'] == "https://example.test/v1/systemone"
     assert post.data == {"model": "jev-latest",
@@ -247,7 +247,7 @@ def test_system_one_one_shot_over_file(tmp_path, monkeypatch, capsys):
         return {"type": "choice", "choice": "billing", "confidence": 0.97,
                 "probabilities": {"billing": 0.98, "technical": 0.02}}
     post = _install_system_one(tmp_path, monkeypatch, reply)
-    code = cli.main(["--system-one", "--file", str(path),
+    code = cli.main(["decide", "--file", str(path),
                      "--choice", "billing=payments", "technical", "--", "which team?"])
     assert code == 0
     assert capsys.readouterr().out == "billing\t0.97\n"
@@ -260,7 +260,7 @@ def test_system_one_model_flag_overrides_config(tmp_path, monkeypatch, capsys):
     def reply(state):
         return {"type": "noul", "noul": 0.5}
     post = _install_system_one(tmp_path, monkeypatch, reply)
-    assert cli.main(["--system-one", "--model", "circuit-8b", "-p", "q"]) == 0
+    assert cli.main(["decide", "--model", "circuit-8b", "-p", "q"]) == 0
     assert post.data['model'] == "circuit-8b"
 
 
@@ -273,7 +273,7 @@ def test_system_one_flags_target_the_system_one_stack(tmp_path, monkeypatch, cap
     data['system_one_base_url'] = "https://jev.test/v1"
     with open(config.config_path(), "w") as f:
         json.dump(data, f)
-    code = cli.main(["--system-one", "--base-url", "https://flag.test/v1",
+    code = cli.main(["decide", "--base-url", "https://flag.test/v1",
                      "--api-key", "sk-flag", "-p", "q"])
     assert code == 0
     assert post.calls[-1]['url'] == "https://flag.test/v1/systemone"
@@ -285,7 +285,7 @@ def test_system_one_model_must_come_from_config(tmp_path, monkeypatch, capsys):
         return {"type": "noul", "noul": 0.5}
     _install_system_one(tmp_path, monkeypatch, reply, model=None)
     with pytest.raises(SystemExit):
-        cli.main(["--system-one", "-p", "q"])
+        cli.main(["decide", "-p", "q"])
     assert "system_one_model" in capsys.readouterr().err
 
 
@@ -297,7 +297,7 @@ def test_system_one_api_error_is_reported(tmp_path, monkeypatch, capsys):
     def failing_post(url, **kwargs):
         return FakeSystemOneResponse({}, status_code=422)
     monkeypatch.setattr(api.requests, "post", failing_post)
-    assert cli.main(["--system-one", "-p", "q"]) == 1
+    assert cli.main(["decide", "-p", "q"]) == 1
     assert "422" in capsys.readouterr().err
 
 
@@ -307,7 +307,7 @@ def test_system_one_line_by_line_keeps_input_order(tmp_path, monkeypatch, capsys
         return {"type": "noul", "noul": scores[state]}
     post = _install_system_one(tmp_path, monkeypatch, reply,
                                stdin="open('x')\n\nimport os\nprint(1)\n")
-    code = cli.main(["--line-by-line", "--cores", "3", "--system-one",
+    code = cli.main(["--line-by-line", "--cores", "3", "decide",
                      "--", "does this touch the file system?"])
     assert code == 0
     assert capsys.readouterr().out == ("open('x')\t0.97\n"
@@ -328,3 +328,53 @@ def test_system_one_run_contract():
     assert list(run) == []
     assert run.text == "ABC"
     run.close()
+
+
+# --- cai decide ---------------------------------------------------------------
+
+def _decide_args(argv):
+    return cli.build_parser().parse_args(argv)
+
+
+def test_decide_is_a_subcommand_with_its_own_question_flags():
+    args = _decide_args(["decide", "--choice", "ok", "fail=it broke", "--file", "log.txt",
+                         "-p", "how did it go?"])
+    assert args.command == "decide"
+    assert args.choice == ["ok", "fail=it broke"]
+    assert args.file == "log.txt"
+    assert args.prompt == "how did it go?"
+    assert cli._system_one_question(args, args.prompt) == {
+        "type": "choice",
+        "instructions": "how did it go?",
+        "criteria": {"ok": None, "fail": "it broke"},
+    }
+
+
+def test_decide_keeps_a_flag_given_before_it_and_the_top_level_defaults():
+    args = _decide_args(["--file", "log.txt", "--model", "m1", "decide", "--score", "bad", "good"])
+    assert args.file == "log.txt"
+    assert args.model == "m1"
+    assert args.cores == 1
+    assert args.line_by_line is False
+    assert args.score == ["bad", "good"]
+
+
+def test_system_one_flags_are_gone_from_the_top_level():
+    for argv in (["--system-one", "-p", "x"], ["--choice", "a", "b", "-p", "x"],
+                 ["--score", "a", "b", "-p", "x"]):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+
+def test_decide_needs_a_question():
+    with pytest.raises(SystemExit):
+        cli.main(["decide", "--file", "x"])
+
+
+def test_decide_refuses_choice_with_score():
+    with pytest.raises(SystemExit):
+        cli.main(["decide", "--choice", "a", "b", "--score", "c", "d", "--file", "x", "-p", "q"])
+
+
+def test_headless_takes_an_id():
+    assert "--headless [ID]" in cli.build_parser().format_usage()

@@ -36,12 +36,11 @@ One run at a time (the single conversation is driven by one worker thread), many
 clients per agent in a broadcast. The agent (and its conversation) persists across
 (re)connects. The Agent itself is never modified to make this work.
 
-The one op that changes WHICH agent is served is 'clone': it swaps the wrapped
-agent for a fresh branch of itself (Agent.clone) behind the same socket, closing
-the retiree - the served endpoint outlives any one agent, but there is only ever
-one agent behind it. The op's optional value is an overrides dict of the branch's
-nameable state (model, system_prompt, messages, tools, skills, ...), so 'branch a
-copy' and 'replace with fresh' are the same op with different specs."""
+A socket serves ONE agent for its whole life: no op swaps the agent behind it
+or renames it, so an agent's name, its socket and its session file always
+agree. Leaving a session for another - a fresh one, a saved one, a branch - is
+the client's business: it launches a new agent (the 'save' op hands it this
+one's state as a session file) and connects to that."""
 from __future__ import annotations
 
 import itertools
@@ -54,6 +53,7 @@ import threading
 from cai.agent import _tool_name
 from cai.agents_registry import AgentsRegistry
 from cai.channel import UnixSocketServer
+from cai.origin import first_prompt
 from cai.ui import BaseUI
 from cai.wire import Wire
 
@@ -62,13 +62,15 @@ log = logging.getLogger("cai")
 
 # control ops that mutate live agent state a run reads - the conversation, the
 # tool/skill registries, the base prompt: these are queued to the worker so they
-# apply between turns and never race the run loop. every other control op (reads
-# - get_messages serves an atomic list() snapshot - and set_model, a single
-# attribute assignment) is answered inline on the reader thread, so a poll is
-# served even while a turn is running.
+# apply between turns and never race the run loop. one that arrives while a
+# turn is running (or waiting to) is acknowledged at once with Wire.QUEUED as its
+# value - the client is not kept waiting for the turn to end - and applied
+# when the worker gets to it; if it then fails, the failure is reported on the
+# agent (report_error), where every client's error poll finds it. every other
+# control op (reads - get_messages serves an atomic list() snapshot - and
+# set_model, a single attribute assignment) is answered inline on the reader
+# thread, so a poll is served even while a turn is running.
 _DEFERRED_OPS = ("set_messages",
-                 "load",
-                 "clone",
                  "set_selected_tools",
                  "set_selected_skills",
                  "set_system_prompt_base",
@@ -263,17 +265,25 @@ class WiredAgent:
     constructing with a channel attaches it at once, so the single-client form
     WiredAgent(agent, channel).serve() keeps working."""
 
-    def __init__(self, agent, channel=None):
+    def __init__(self, agent, channel=None, *, keep_ui=False):
         self.agent = agent
         self.ui = WireUI(self)          # sender is self: prompts broadcast to all
         # the served agent's humans are now the wire clients: route its hooks' UI
-        # prompts over the channels.
-        agent.set_ui(self.ui)
+        # prompts over the channels. keep_ui leaves the agent's own UI in
+        # place - a one-shot `cai -p` run is served so it can be seen and can
+        # launch sub-agents, but its human is still the one at its terminal.
+        if not keep_ui:
+            agent.set_ui(self.ui)
         self._wires = set()             # the live Wire connections
         self._wires_lock = threading.Lock()
         self._work = queue.Queue()      # ("submit", text) | ("control", op, value, wire)
+        # the turns queued or running on the worker: counted by the reader
+        # when it queues one, uncounted by the worker when it is over.
+        self._turns = 0
+        self._turns_lock = threading.Lock()
         self._lock = threading.Lock()
         self._closed = False
+        self._done = threading.Event()  # set once serving has ended (see wait_closed)
         # a self-pipe so attach()/disconnect()/shutdown() can break the reader out
         # of a blocked select() to rebuild its wire set (or exit).
         self._wake_r, self._wake_w = socket.socketpair()
@@ -290,8 +300,11 @@ class WiredAgent:
 
     def disconnect(self, wire):
         """drop a client connection, close its channel, and wake the reader. when
-        the last client leaves, abort an in-flight turn and free any pending prompt
-        (nobody is left to answer) - but keep serving for the next (re)connect."""
+        the last client leaves, a pending prompt is freed (nobody is left to
+        answer it, so the hook gets its default) - but a turn in flight runs
+        on: the agent is not its clients', and one that was looking at it and
+        went elsewhere - a TUI tab moved to another agent, a --tail that ended -
+        must not end its work. serving goes on for the next (re)connect."""
         with self._wires_lock:
             if wire not in self._wires:
                 return
@@ -302,7 +315,6 @@ class WiredAgent:
         except OSError:
             pass
         if remaining == 0:
-            self.agent.stop()
             self.ui.cancel_pending()
         self._wake()
 
@@ -328,6 +340,23 @@ class WiredAgent:
     def shutdown(self):
         """retire the agent and end serving for every client."""
         self._shutdown()
+
+    def relay_event(self, event):
+        """broadcast one Event of a turn somebody else is driving - a one-shot
+        run iterated on its own thread (cai.cli), not submitted over a wire -
+        so the clients attached here still see it happen."""
+        self._broadcast("send_event", event)
+
+    def relay_result(self, text):
+        """broadcast the final answer of a turn driven elsewhere (see
+        relay_event)."""
+        self._broadcast("send_result", text)
+
+    def wait_closed(self, timeout=None):
+        """block until serving has ended - a 'kill' op or shutdown() - or
+        `timeout` seconds passed; returns whether it ended. how a process
+        whose whole job is serving one agent (cai --headless) knows to exit."""
+        return self._done.wait(timeout)
 
     def _read_loop(self):
         """select() across the wake pipe and every attached wire; route each wire's
@@ -388,7 +417,7 @@ class WiredAgent:
             # the loop without appending a user turn. real submits always carry
             # non-empty text (the TUI guards empty input), so nothing else hits
             # this path.
-            self._work.put(("submit", msg.get("text")))
+            self._queue_turn(("submit", msg.get("text")))
             return
         if kind == Wire.CONTROL:
             op = msg.get("op")
@@ -397,6 +426,14 @@ class WiredAgent:
                 self._work.put(("control", op, msg.get("value"), wire))
                 return
             if op in _DEFERRED_OPS:
+                if self._turn_ahead():
+                    # not applied yet: nobody waits for it (wire None).
+                    self._work.put(("control", op, msg.get("value"), None))
+                    try:
+                        wire.send_control_result(True, Wire.QUEUED, None)
+                    except OSError:
+                        pass
+                    return
                 self._work.put(("control", op, msg.get("value"), wire))
                 return
             self._run_control(op, msg.get("value"), wire)
@@ -409,7 +446,7 @@ class WiredAgent:
             text = msg.get("text") or ""
             origin = msg.get("origin") or None
             if not self.agent.steer(text, run_on_idle=False, origin=origin):
-                self._work.put(("steer-run",))
+                self._queue_turn(("steer-run",))
             return
         if kind == Wire.INTERRUPT:
             self.agent.stop()
@@ -417,6 +454,25 @@ class WiredAgent:
         if kind == Wire.REPLY:
             self.ui.resolve(msg.get("id"), msg.get("value"))
             return
+
+    def _queue_turn(self, item):
+        """hand the worker a turn to run, counted until it is over."""
+        with self._turns_lock:
+            self._turns += 1
+        self._work.put(item)
+
+    def _turn_over(self):
+        with self._turns_lock:
+            self._turns -= 1
+
+    def _turn_ahead(self):
+        """whether a state change queued now would wait behind a turn: one is
+        queued or running on the worker, or the agent is mid-run on a thread
+        of its own (a one-shot run served meanwhile)."""
+        with self._turns_lock:
+            if self._turns > 0:
+                return True
+        return self.agent.busy()
 
     def _work_loop(self):
         """run queued turns and control ops one at a time, until shutdown."""
@@ -427,12 +483,18 @@ class WiredAgent:
 
             try:
                 if kind == "submit":
-                    self._run_turn(item[1])
+                    try:
+                        self._run_turn(item[1])
+                    finally:
+                        self._turn_over()
                 elif kind == "steer-run":
                     # drain queued steer texts as a fresh turn - unless a run
                     # that started in the meantime already delivered them.
-                    if self.agent.steer_pending():
-                        self._run_turn(None)
+                    try:
+                        if self.agent.steer_pending():
+                            self._run_turn(None)
+                    finally:
+                        self._turn_over()
                 elif kind == "control":
                     self._run_control(item[1], item[2], item[3])
                     if item[1] == "kill":
@@ -464,6 +526,7 @@ class WiredAgent:
             self._wake_r.close()
         except OSError:
             pass
+        self._done.set()
 
     def _broadcast(self, method, *args):
         """call `method`(*args) on every live wire as a best-effort send: a wire
@@ -511,12 +574,18 @@ class WiredAgent:
     def _run_control(self, op, value, wire):
         """dispatch one control op and answer with a CONTROL_RESULT unicast back to
         the wire that asked. a raise becomes a failed result rather than killing the
-        serve loop."""
+        serve loop. `wire` is None for an op that was acknowledged when it was
+        queued (see _DEFERRED_OPS): nobody is waiting, so a failure is reported
+        on the agent instead."""
         try:
             ok, result, error = self._control(op, value)
         except Exception as e:
             log.exception("wired control %r failed", op)
             ok, result, error = False, None, f"{type(e).__name__}: {e}"
+        if wire is None:
+            if not ok:
+                self.agent.report_error(f"{op} (queued behind a turn) failed: {error}")
+            return
         try:
             wire.send_control_result(ok, result, error)
         except OSError:
@@ -568,6 +637,12 @@ class WiredAgent:
         if op == "set_system_prompt_base":
             agent.set_system_prompt_base(value)
             return True, None, None
+        if op == "set_display_name":
+            # value is the new display name, or None / blank to drop it; the
+            # name as kept comes back. answered inline, even mid-run: it is
+            # one attribute assignment (see Agent.set_display_name for how a
+            # running agent gets it saved).
+            return True, agent.set_display_name(value), None
         if op == "get_paths":
             return True, agent.get_paths(), None
         if op == "set_paths":
@@ -583,6 +658,7 @@ class WiredAgent:
             children = list(agent.children)
             value = {}
             value["name"] = agent.name
+            value["display_name"] = agent.display_name
             value["model"] = agent.model
             value["skills"] = list(agent.get_selected_skills())
             value["tools"] = list(agent.get_selected_tools())
@@ -592,6 +668,9 @@ class WiredAgent:
             value["system_prompt_base"] = agent.system_prompt_base
             value["pending_steer"] = agent.steer_count()
             value["tokens"] = agent.tokens
+            value["busy"] = agent.busy()
+            # list() is an atomic snapshot of a list a run may be appending to.
+            value["first_prompt"] = first_prompt(list(agent.messages))
             return True, value, None
         if op == "get_steer":
             # the queued steer texts in delivery order - what :pending lists.
@@ -603,37 +682,12 @@ class WiredAgent:
             removed = agent.steer_remove(int(value.get("index", -1)),
                                          value.get("text", ""))
             return True, removed, None
-        if op == "clone":
-            # swap the served agent for a fresh branch of itself: same socket,
-            # same wires, same WireUI - every connected client now observes the
-            # clone, so nothing migrates on the client side. value is an
-            # optional overrides dict (Agent.clone's nameable state - model,
-            # system_prompt, messages, ...) so a client can shape what the
-            # branch is in the same op; an unknown key fails the op and leaves
-            # the incumbent serving. the retired agent is closed here (deferred
-            # op: this runs on the worker, serial with turns), after handing
-            # over the session scratch it may own - the cloned conversation can
-            # reference paths inside it, so it must outlive the retiree and die
-            # with the branch instead.
-            branch = agent.clone(overrides=value)
-            branch.set_ui(self.ui)
-            if agent._scratch_owned:
-                agent._scratch_owned = False
-                branch._scratch_owned = True
-            self.agent = branch
-            agent.close()
-            info = {}
-            info["name"] = branch.name
-            return True, info, None
         if op == "save":
             # value is the target path, or None for the agent's own <name>.flow;
             # the path written comes back to the client. answered inline, even
             # mid-run: save() snapshots the conversation via list(self.messages)
             # (the same atomic-copy argument as get_messages above).
             return True, agent.save(value), None
-        if op == "load":
-            agent.load(value)
-            return True, None, None
         return False, None, f"unknown control op: {op!r}"
 
 
@@ -651,17 +705,16 @@ class UnixWiredAgent:
     keyed by the agent's name, so every UnixWiredAgent registers in one place. a
     caller wanting a private socket (a test, an isolated child) passes its own."""
 
-    def __init__(self, agent, path=None, *, backlog=8):
+    def __init__(self, agent, path=None, *, backlog=8, keep_ui=False):
         if path is None:
             AgentsRegistry.ensure_dir()
             path = AgentsRegistry.sock_path(agent.name)
         self.server = UnixSocketServer(path, backlog=backlog)
-        self.wired = WiredAgent(agent)
+        self.wired = WiredAgent(agent, keep_ui=keep_ui)
 
     @property
     def agent(self):
-        """the agent currently served - read through to the hub, since the
-        'clone' op swaps it for a branch mid-serve."""
+        """the agent served."""
         return self.wired.agent
 
     @property

@@ -5,8 +5,6 @@ import os
 
 from cai import config
 from cai import theme
-from cai import usage
-from cai.events import EventType
 from cai.screen import Screen
 from cai.screen.ansi import SGR_RESET
 from cai.screen.overlays import config as overlay_config
@@ -14,10 +12,10 @@ from cai.screen.overlays.config import Setting
 from cai import sessions_index
 from cai.session import SessionsRegistry
 from cai.wire import Wire
-from cai.tui.transcript import _AttachView, _Transcript, _replay_messages
+from cai.tui.transcript import _AttachView, _replay_messages
 from cai.tui.client import _CONTINUE, _agent_control
 from cai.tui.status import (
-    _agent_status_lines, _flow_status_lines, _pack_names, _show_agent_errors,
+    _flow_status_lines, _pack_names, _show_agent_errors,
 )
 
 
@@ -136,6 +134,11 @@ def _open_history(screen, client, status, jobs, cfg):
         title="history",
         hints='  j/k /:search ↵:fork ESC:cancel')
     if sel is None:
+        return
+    if screen.busy:
+        # the view opens while a turn runs, to look around; a fork replaces
+        # the conversation that turn is writing to.
+        screen.write("[busy — fork when the running turn ends]\n", kind=Screen.META, block=True)
         return
     client.set_messages(tree.prefix_messages(sel))
     screen.clear_buffer()
@@ -293,6 +296,11 @@ def _open_sessions(screen, client, status, cfg):
         if node["id"] != sel: continue
         path = node.get("path")
         if path is None:
+            return
+        if screen.busy:
+            # as in :history: looking is fine, leaving a running turn is not.
+            screen.write("[busy — resume a session when the running turn ends]\n",
+                         kind=Screen.META, block=True)
             return
         _load_session(screen, client, status, path, cfg)
         return
@@ -524,101 +532,6 @@ def _open_config(screen, client, cfg):
     screen.prompt_config_overlay(settings)
 
 
-def _attach_agent(screen, node, cfg, stop_fn, requests, limit_fn=None):
-    """watch one live agent from the :agents view: attach a read-only wire to
-    its socket and mirror its conversation full-screen - the stored messages
-    first (get_messages over a short-lived control connection), then the run's
-    EVENT broadcast streamed live (a UnixWiredAgent broadcasts to every
-    attached wire, and a sub-agent's owner thread keeps its own wire, so this
-    one may come and go freely without stopping anything). nothing is ever
-    sent on the wire - no SUBMIT/STEER/INTERRUPT, and PROMPT broadcasts are
-    ignored (the owner answers them) - so the watched agent cannot be driven
-    from here. the snapshot is fetched after the stream attaches, so a message
-    completing in between may render twice - a duplicated tool line at worst,
-    never a lost one. Ctrl-L hands off to the messages overlay (the overlays
-    each own the terminal, so it opens here, between attach entries) and then
-    re-attaches - a fresh connect and snapshot, same as the first entry.
-    returns False when the socket is unreachable on the first attempt (the
-    agent just finished), so the caller falls back to the scrollback attach
-    view over the autosaved flow; an agent that dies during the messages
-    overlay ends the dive back at the tree instead. limit_fn(model) gives the
-    context window for the status row's ctx readout, whose token count starts
-    from get_info and follows the USAGE events streamed while attached."""
-    from cai.agents_registry import AgentsRegistry
-
-    name = node["id"]
-    title = node.get("name") or name
-    attached = False
-    limit = 0
-    if limit_fn is not None:
-        limit = limit_fn(node.get("model", ""))
-    tokens = {}
-    tokens["total"] = 0
-
-    def _ctx():
-        if not limit:
-            return ''
-        return usage.format_ctx(tokens["total"], limit)
-    while True:
-        try:
-            channel = AgentsRegistry.connect(name)
-        except OSError:
-            return attached
-        stream = Wire(channel)
-        snapshot = _agent_control(name, "get_messages")
-        info = _agent_control(name, "get_info") or {}
-        tokens["total"] = info.get("tokens", 0)
-        view = _AttachView(screen.cols)
-        _replay_messages(view, snapshot or [], cfg)
-        transcript = _Transcript(view, cfg)
-
-        def _drain():
-            try:
-                messages = stream.recv()
-            except OSError:
-                messages = None
-            if messages is None:
-                transcript.note(f"[{title} finished]\n", Screen.META)
-                return False
-            for msg in messages:
-                if msg.get("type") != Wire.EVENT: continue
-                event = Wire.event_from_dict(msg["event"])
-                if event.type == EventType.USAGE:
-                    tokens["total"] = usage.total_tokens(event.usage)
-                transcript.event(event)
-            return True
-
-        def _kill():
-            stop_fn(name)
-
-        def _status(max_rows, max_cols):
-            return _agent_status_lines(name, max_rows, max_cols)
-
-        try:
-            action = screen.prompt_attach_overlay(view,
-                                                  title=title,
-                                                  watch=channel,
-                                                  drain_fn=_drain,
-                                                  kill_fn=_kill,
-                                                  ctx_fn=_ctx,
-                                                  status_fn=_status)
-        finally:
-            try:
-                channel.close()
-            except OSError:
-                pass
-        attached = True
-        if action == "requests":
-            _open_requests(screen, requests, name, f"Requests · {title}")
-            continue
-        if action != "messages":
-            return True
-        messages = _agent_control(name, "get_messages")
-        if messages is None:
-            messages = snapshot or []
-        screen.prompt_messages_overlay(messages)
-
-
 _PREVIEW_MESSAGES = 40
 
 
@@ -694,30 +607,22 @@ def _agent_detail_lines(model, skills, tools, width):
     return lines
 
 
-def _open_agents(screen, client, cfg, requests, status=None):
+def _open_agents(screen, self_id, cfg, requests):
     """open the live sub-agents tree, built solely from the agents sockets. each
     live agent answers get_info (name, model, the ids of its children); the tree
     is linked from those children lists, and a child with no live socket of its
     own (finished, torn down) still shows as a leaf. preview reads a live agent's
-    conversation over its socket; Enter attaches to it read-only (a finished one
-    opens its stored transcript instead); Ctrl-K interrupts a live sub-agent.
-    the TUI's own agent is the root, marked self - Enter on it just returns to
-    the conversation, which is that very view."""
+    conversation over its socket; Ctrl-K interrupts a live sub-agent.
+
+    Enter on a live agent returns its name: the caller attaches its tab to it
+    (_Tab.attach), a full client of the agent. Enter on a finished one opens
+    its stored transcript here, read-only - there is no agent left to attach
+    to - and comes back to the tree. `self_id` is the agent the caller's tab is
+    on ('' when it is on none - `cai --attach` picking its first): it is
+    marked self, and Enter on it just returns to the conversation, which is
+    that very view. returns None when nothing is to be attached to."""
     from cai.agents_registry import AgentsRegistry
     from cai.screen.ansi import SGR_DIM_GRAY, SGR_RESET
-
-    # the tree is keyed by socket name, and this session's socket keeps the
-    # name it was bound under while :new or a loaded session renames the agent
-    # behind it - so self is found by the name its socket reports, not assumed
-    # to be the socket's own.
-    self_name = client.get_info().get("name", "")
-    self_id = self_name
-    for name in AgentsRegistry.list_names():
-        info = _agent_control(name, "get_info")
-        if info is None: continue
-        if info.get("name") != self_name: continue
-        self_id = name
-        break
 
     def _nodes():
         nodes = {}
@@ -728,6 +633,9 @@ def _open_agents(screen, client, cfg, requests, status=None):
             node["id"] = name
             node["parent"] = None
             node["name"] = info.get("name") or name
+            if info.get("display_name"):
+                # the id stays in sight: it is what `cai --attach` takes.
+                node["name"] = f"{info['display_name']} · {node['name']}"
             node["model"] = info.get("model", "")
             node["skills"] = info.get("skills") or []
             node["tools"] = sorted(info.get("tools") or [])
@@ -838,32 +746,30 @@ def _open_agents(screen, client, cfg, requests, status=None):
         finally:
             channel.close()
 
-    # Enter dives into the selected agent, ESC backs out one level: the attach
-    # view (live-streaming for a running agent, pure scrollback for a finished
-    # one) returns to the tree, the tree to the conversation.
+    # Enter on a live agent hands it to the caller to attach to. a finished
+    # one is dived into here - pure scrollback over its saved session - and
+    # ESC backs out one level: the scrollback to the tree, the tree to the
+    # conversation.
     while True:
         sel = screen.prompt_agents_overlay(_nodes, _preview, stop_fn=_stop,
                                            self_id=self_id)
         if sel is None:
-            return
+            return None
         chosen = None
         for node in _nodes():
             if node["id"] != sel: continue
             chosen = node
             break
         if chosen is None:
-            return
+            return None
         if chosen["id"] == self_id:
-            return
-        limit_fn = None
-        if status is not None:
-            limit_fn = status.limit_for
-        if chosen.get("live") and _attach_agent(screen, chosen, cfg, _stop, requests, limit_fn):
-            continue
+            return None
+        if chosen.get("live"):
+            return chosen["id"]
         messages = _messages_for(chosen)
         if messages is None:
             screen.write("[no transcript for this agent]\n", kind=Screen.META, block=True)
-            return
+            return None
         view = _AttachView(screen.cols)
         _replay_messages(view, messages, cfg)
 
@@ -888,12 +794,31 @@ def _open_agents(screen, client, cfg, requests, status=None):
             screen.prompt_messages_overlay(messages)
 
 
+def _pick_agent(settings, requests):
+    """pick a live agent with no tab to pick it from - bare `cai --attach`
+    and bare `cai --tail`: the :agents view on a screen of its own. returns
+    the id of the live agent picked, or None when the view was left without
+    picking one. raises OSError when there is no terminal to show it on."""
+    screen = Screen()
+    try:
+        return _open_agents(screen, "", settings, requests)
+    finally:
+        screen.close(restore_terminal=True)
+
+
 def _tool_label(name):
     """the origin column for a tool entry: the MCP server name (the part before
     '__'), or 'tool' for an unprefixed function tool."""
     if "__" in name:
         return name.split("__", 1)[0]
     return "tool"
+
+
+def _note_queued(screen, what):
+    """say that a change made while the agent is running was taken but not
+    applied yet: the agent changes its `what` between turns."""
+    screen.write(f"[{what}: the change applies when the running turn ends]\n",
+                 kind=Screen.META, block=True)
 
 
 def _open_tools(screen, client, cfg):
@@ -909,7 +834,8 @@ def _open_tools(screen, client, cfg):
     for name in sorted(available):
         entries.append((name, _tool_label(name)))
     new_selected = screen.prompt_tools_overlay(entries, active)
-    client.set_selected_tools(sorted(new_selected))
+    if client.set_selected_tools(sorted(new_selected)):
+        _note_queued(screen, "tools")
     _show_agent_errors(screen, client)
 
 
@@ -921,7 +847,8 @@ def _open_skills(screen, client, cfg):
         screen.write("[no skills available]\n", kind=Screen.META, block=True)
         return
     new_active = screen.prompt_skills_overlay(sorted(available), active)
-    client.set_selected_skills(sorted(new_active))
+    if client.set_selected_skills(sorted(new_active)):
+        _note_queued(screen, "skills")
     _show_agent_errors(screen, client)
 
 
@@ -992,7 +919,12 @@ def _open_system(screen, client):
         edited = screen.edit_in_editor(base, suffix='.md')
         if edited is None:
             continue
-        client.set_system_prompt_base(edited)
+        if client.set_system_prompt_base(edited):
+            # the agent still has the old one until its turn ends; what the
+            # view shows from here on is the base just written.
+            _note_queued(screen, "system prompt")
+            base = edited
+            continue
         base = edited
         info = client.get_info()
         composed = info.get("system_prompt") or ""

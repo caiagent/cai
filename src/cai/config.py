@@ -19,7 +19,7 @@ Optional keys (read via load_optional, never required) may also appear:
                          python tool runs snippets under, instead of the managed
                          ~/.config/cai/venv. cai never builds, rebuilds or
                          deletes a user-supplied env.
-  system_one_model     - the System One decision model `cai --system-one`
+  system_one_model     - the System One decision model `cai decide`
                          and cai.decide ask (e.g. "jev-latest"), served at `base_url` +
                          /systemone - or, when `base_url` is on openrouter.ai,
                          at its Decisions endpoint (model "~typesafe/jev-latest").
@@ -27,6 +27,14 @@ Optional keys (read via load_optional, never required) may also appear:
                          also takes --model).
   system_one_base_url  - the endpoint System One calls go to, when it is not
                          `base_url` (default: `base_url`).
+  reasoning_effort     - the reasoning effort a run asks for when nothing
+                         more specific says (--reasoning-effort, a loaded
+                         session): a provider-dependent level such as "low",
+                         "medium" or "high". default: none is sent.
+  temperature          - the sampling temperature, on the same terms
+                         (--temperature). default: none is sent.
+  max_steps            - the most agentic turns a run takes before giving up,
+                         on the same terms (--max-steps). default: no limit.
   theme                - the TUI colour theme: the name of a <name>.json in
                          ~/.config/cai/themes/ or one shipped with cai (see
                          cai.theme). written by :theme; default "default".
@@ -177,6 +185,37 @@ def load_optional(key, default=None):
     value = data.get(key)
     if value is None:
         return default
+    return value
+
+
+def check_reasoning_effort(value):
+    """`value` as a reasoning-effort default (None: there is none), or
+    ValueError saying what is wrong with it."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"reasoning_effort must be a level name such as \"high\", "
+                         f"not {value!r}")
+    return value.strip()
+
+
+def check_temperature(value):
+    """`value` as a temperature default (None: there is none), or ValueError
+    saying what is wrong with it."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"temperature must be a number, 0 or more, not {value!r}")
+    return float(value)
+
+
+def check_max_steps(value):
+    """`value` as a max-steps default (None: there is none), or ValueError
+    saying what is wrong with it."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"max_steps must be a whole number, 1 or more, not {value!r}")
     return value
 
 

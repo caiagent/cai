@@ -7,8 +7,9 @@ The data (one node per agent across the registry, finished agents kept) and the
 preview/stop logic live in cli.py - this module is pure presentation.
 
 Keys: j/k move, gg/G jump, Ctrl-U/D half-page, /search (n/N to cycle), Enter
-attaches to the selected agent read-only (a finished one opens its stored
-transcript), Ctrl-K kills the selected running agent, ESC closes.
+attaches to the selected agent - the caller opens it as a tab, a full client
+of it (a finished one opens its stored transcript, read-only), Ctrl-K kills
+the selected running agent, ESC closes.
 """
 
 from ..ansi import (

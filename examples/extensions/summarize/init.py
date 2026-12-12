@@ -1,15 +1,15 @@
 """init.py - example extension: summarize and continue (:summarize).
 
 Branches the session for continued research: checkpoints the current session
-to its .flow file, then swaps the served agent for a fresh branch seeded with
-a single summary of everything so far - one LLM call, one swap. You continue
+to its .flow file, then leaves it for a fresh branch - a new agent - seeded with
+a single summary of everything so far - one LLM call, one move. You continue
 in a near-empty context that still knows what happened; the full session
 stays frozen in the checkpoint, back via :sessions (or :load <path>).
 
 The same seam as examples/extensions/checkpoint - save + clone - with the branch's
 conversation specified in the clone's spec ({'messages': [seed]}): a key
 present in the spec overrides, an absent one inherits. The summary is made
-BEFORE the swap so a failed LLM call leaves the session untouched."""
+BEFORE the move so a failed LLM call leaves the session untouched."""
 import json
 
 import cai
@@ -17,7 +17,7 @@ from cai.screen.ansi import SGR_AZURE_ON_DGRAY
 from cai.screen.chip import Chip
 
 
-@cai.command(help="branch to a fresh session seeded with a summary of this one")
+@cai.command(help="branch to a fresh session seeded with a summary of this one", idle=True)
 def summarize(ctx: cai.CommandContext):
     """Checkpoint the session, then continue on a summary-seeded branch."""
     messages = ctx.client.get_messages()
@@ -46,7 +46,7 @@ def summarize(ctx: cai.CommandContext):
                        "research]: " + summary)
     info = ctx.client.clone({"messages": [seed]})
     if not info:
-        ctx.write("clone failed: the agent was not swapped\n")
+        ctx.write("clone failed: still on the checkpointed session\n")
         return
     ctx.write(f"checkpoint {saved}\n"
               f"continuing as {info.get('name')} on a summary of "

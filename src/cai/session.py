@@ -7,6 +7,7 @@ uses - holding a conversation plus the settings needed to resume it:
       "version": 3,
       "messages": [ {"role": "system", ...}, {"role": "user", ...}, ... ],
       "children": [ <name>, ... ],           # ids of the sub-agents this one launched
+      "display_name": <str|null>,            # what the user called the agent (:name)
       "settings": {
         "system_prompt_base": <str|null>,   # the user-supplied base prompt
         "skills":           [<name>, ...],
@@ -102,11 +103,14 @@ class SessionsRegistry:
                      reasoning_effort=None,
                      temperature=None,
                      max_steps=None,
-                     children=None):
+                     children=None,
+                     display_name=None):
         """build the flow JSON payload. system_prompt (the composed prompt) is
         prepended as a leading system message when set; system_prompt_base is
         what actually round-trips. children is the ids of the sub-agents this
-        agent launched, stored so the :sessions picker can rebuild the tree."""
+        agent launched, stored so the :sessions picker can rebuild the tree.
+        display_name is what the user called the agent (None when nothing):
+        the picker shows it in the session's label."""
         full = list(messages)
         if system_prompt:
             lead = {}
@@ -127,6 +131,7 @@ class SessionsRegistry:
         payload["version"] = SessionsRegistry.FLOW_VERSION
         payload["messages"] = full
         payload["children"] = list(children or [])
+        payload["display_name"] = display_name
         payload["settings"] = settings
         return payload
 
@@ -171,9 +176,11 @@ class SessionsRegistry:
 
     @staticmethod
     def session_label(path, payload=None):
-        """one-line picker label: '<date>  (<n> msgs)  <first user snippet>'.
-        payload is the parsed flow when the caller already holds it (the
-        sessions index reads each file once); else it is read here."""
+        """one-line picker label: '<date>  (<n> msgs)  <first user snippet>',
+        the snippet preceded by '<display name> - ' for a session the user
+        named (:name). payload is the parsed flow when the caller already
+        holds it (the sessions index reads each file once); else it is read
+        here."""
         stamp = SessionsRegistry.session_stamp(path)
         if payload is None:
             try:
@@ -194,4 +201,44 @@ class SessionsRegistry:
             break
 
         snippet = " ".join(first_user.split())[:60]
+        display_name = payload.get("display_name")
+        if display_name:
+            snippet = f"{display_name} - {snippet}".rstrip(" -")
         return f"{stamp}  ({len(convo)} msgs)  {snippet}".rstrip()
+
+
+def autosave_hooks(settings):
+    """the (event, fn) hooks that persist an agent to its '<name>.flow' on
+    every conversation change - what a long-lived agent (a TUI tab, a
+    `cai --headless` agent) is constructed with, so its session survives it.
+
+    AFTER_RUN (the final answer landed) and MESSAGES_MUTATED (tool results
+    appended mid-run, plus out-of-run edits like a :history fork) together
+    cover every change a run makes: a no-tool turn ends in AFTER_RUN; a tool
+    step appends results and fires MESSAGES_MUTATED. loading a session fires
+    MESSAGES_LOADED, not MESSAGES_MUTATED, so a plain load - whose messages
+    came straight off disk - is not written back and does not bump the file's
+    mtime. the agent comes through ctx.data, and the hook runs on the thread
+    driving the run, so it sees a consistent conversation.
+
+    `settings` is the live cai.settings: auto_save_sessions is read on every
+    save, so flipping it in :config takes effect at once."""
+    from cai.hooks import HookEvent
+
+    def _autosave(ctx):
+        if not settings.auto_save_sessions: return
+        saved = (ctx.data or {}).get("agent")
+
+        if saved is None: return
+        if not SessionsRegistry.has_real_messages(saved.get_messages()): return
+
+        try:
+            saved.save()
+            SessionsRegistry.prune(settings.max_sessions_mb)
+        except OSError:
+            pass
+
+    hooks = []
+    hooks.append((HookEvent.AFTER_RUN, _autosave))
+    hooks.append((HookEvent.MESSAGES_MUTATED, _autosave))
+    return hooks

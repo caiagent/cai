@@ -1,10 +1,10 @@
 # checkpoint — an example cai extension
 
 Session checkpoints: **`:checkpoint`** saves the session to its `.flow` file (the
-checkpoint), then swaps the served agent for a fresh branch of itself. You keep
-typing into the same conversation, but under a new agent name — so autosave
-writes the branch to a **new** `.flow` from here on and the checkpoint file
-stays frozen at this point. Return to the checkpoint with `:sessions` (or
+checkpoint), then leaves it for a fresh branch of itself — a new agent carrying
+the conversation, which the tab moves to. You keep typing into the same
+conversation, but under a new agent name — so autosave writes the branch to a
+**new** `.flow` from here on and the checkpoint file stays frozen at this point. Return to the checkpoint with `:sessions` (or
 `:load <path>`).
 
 ## Layout
@@ -29,16 +29,21 @@ Start cai: `:checkpoint` tab-completes after `:` and is in the Ctrl-P palette.
 
 ## How it works
 
-Two control ops over the wire client, nothing else:
+Two calls on the tab's client, nothing else:
 
 - `ctx.client.save(None)` — persist the session to `<name>.flow` (the
   checkpoint).
-- `ctx.client.clone()` — the `clone` op: the server swaps its agent for an
-  `Agent.clone()` of it behind the same socket. The conversation, model,
-  tools, and skills carry over; the retired agent is closed after handing its
-  scratch directory to the branch. Nothing migrates on the client side.
+- `ctx.client.clone()` — launch a new agent as a branch of this one and move
+  the tab to it. The conversation, model, tools, and skills carry over; the
+  branch has its own name, socket and scratch directory (a file the old
+  agent left in its scratch is not there for the branch). The agent left
+  behind is closed. `ctx.client` is the same object before and after — it
+  now talks to the branch.
 
-The swap is a deferred op — it applies between turns, never racing a run.
+An agent behind a socket never turns into another one, so there is no wire op
+for this: the TUI reads the agent's state (its `save`) and launches the new
+agent itself. The command is registered `idle=True`: leaving an agent closes
+it, so `clone()` refuses while a run is in flight.
 
 ## Notes
 

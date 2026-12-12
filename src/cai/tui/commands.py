@@ -43,8 +43,12 @@ class _Command:
 
     takes_arg: the palette pre-fills command mode (':save ') for it instead
                of running it at once.
-    idle:      refused while a run is in flight - a command that changes the
-               conversation, or the tool registry, under the worker's feet.
+    idle:      refused while a run is in flight - a command that replaces
+               the conversation under the worker's feet at once (:clear,
+               :new, :load ...). a view is not one: it opens at any time, and
+               what is done in it mid-run is either queued by the agent to
+               the end of the turn (:tools, :skills, :system) or refused
+               when it is picked (:history, :sessions).
     aliases:   other names that run it; not listed in the palette.
     listed:    shown in the palette and offered by ':' completion."""
     name: str
@@ -113,11 +117,16 @@ def _paths_command(screen, client, head, arg):
         if arg == "-":
             spec = ""
         if head == "allow":
-            error = client.set_paths(allowed=spec)
+            error, queued = client.set_paths(allowed=spec)
         else:
-            error = client.set_paths(disallowed=spec)
+            error, queued = client.set_paths(disallowed=spec)
         if error:
             screen.write(f"[:{head} {error}]\n", kind=Screen.META, block=True)
+            return
+        if queued:
+            # the list below would still be the old one.
+            screen.write(f"[:{head}: the change applies when the running turn ends]\n",
+                         kind=Screen.META, block=True)
             return
     roots = client.get_paths().get(side) or []
     if not roots:
@@ -162,11 +171,12 @@ def _clear(ctx):
 
 
 def _new(ctx):
-    """:new - leave this session and start a fresh one in its place: the
-    served agent is swapped for a branch of itself with an empty conversation
-    (model, base prompt, tools and skills carry over). the branch has its own
-    name, so the session left behind keeps its autosaved .flow - it stays in
-    :sessions - and this one writes its own from its first turn."""
+    """:new - leave this session and start a fresh one in its place: a new
+    agent is launched as a branch of this one with an empty conversation
+    (model, base prompt, tools and skills carry over) and the tab moves to
+    it. the branch has its own name, socket and scratch directory, so the
+    session left behind keeps its autosaved .flow - it stays in :sessions -
+    and this one writes its own from its first turn."""
     spec = {}
     spec["messages"] = []
     if ctx.client.clone(spec) is None:
@@ -175,6 +185,25 @@ def _new(ctx):
     ctx.screen.history_tree = None
     ctx.screen.clear_buffer()
     _refresh_tokens(ctx.status)
+
+
+def _agents(ctx):
+    """:agents - the live agents tree. Enter on a live agent attaches this
+    tab to it (_Tab.attach): the tab becomes a full client of that agent, and
+    the one it was on runs on."""
+    if ctx.jobs.snapshot():
+        # a prompt queued here was meant for this agent, not the next one.
+        ctx.note("prompts are still queued for this agent (:pending) - not leaving it")
+        return
+    self_id = ctx.client.get_info().get("name", "")
+    name = _open_agents(ctx.screen, self_id, ctx.settings, ctx.tab.shared.requests)
+    if name is None:
+        return
+    try:
+        ctx.tab.attach(name)
+    except OSError as e:
+        ctx.screen.write(f"[error: could not attach to {name}: {e}]\n",
+                         kind=Screen.ERROR, block=True)
 
 
 def _redraw(ctx):
@@ -188,6 +217,49 @@ def _paths(ctx):
     if ctx.arg and ctx.refuse_busy():
         return
     _paths_command(ctx.screen, ctx.client, ctx.head, ctx.arg)
+
+
+def _name_command(screen, client, arg):
+    """:name. bare shows what the agent is called; text calls it that; a lone
+    '-' takes the name away, the agent going by its id again. returns the
+    agent's info when the name changed (the caller relabels its tab from
+    it), else None."""
+    if not arg:
+        info = client.get_info()
+        display_name = info.get("display_name")
+        if display_name:
+            screen.write(f"[{display_name} (id {info.get('name', '')})]\n",
+                         kind=Screen.META, block=True)
+        else:
+            screen.write(f"[no name - id {info.get('name', '')}; :name <text> sets one]\n",
+                         kind=Screen.META, block=True)
+        return None
+    wanted = arg
+    if wanted == "-":
+        wanted = None
+    kept = client.set_display_name(wanted)
+    if wanted is not None and not kept:
+        screen.write("[:name failed]\n", kind=Screen.ERROR, block=True)
+        return None
+    info = client.get_info()
+    if kept:
+        screen.write(f"[named {kept}]\n", kind=Screen.META, block=True)
+    else:
+        screen.write(f"[name removed - id {info.get('name', '')}]\n",
+                     kind=Screen.META, block=True)
+    return info
+
+
+def _name(ctx):
+    """:name - what this tab's agent is called. the name is the agent's, not
+    the tab's: every client of the agent sees it, and it is saved in the
+    agent's session file."""
+    info = _name_command(ctx.screen, ctx.client, ctx.arg)
+    if info is None:
+        return
+    # the tab line now, not at the poll loop's next pass.
+    ctx.tab.note_info(info)
+    ctx.tabs.refresh_bar()
 
 
 def _save(ctx):
@@ -216,31 +288,28 @@ _SESSION_COMMANDS = [
     _Command("models", "switch the model (pin favorites)",
              lambda ctx: _open_models(ctx.screen, ctx.client, ctx.status, ctx.tab.shared.registry)),
     _Command("tools", "enable / disable tools",
-             lambda ctx: _open_tools(ctx.screen, ctx.client, ctx.settings), idle=True),
+             lambda ctx: _open_tools(ctx.screen, ctx.client, ctx.settings)),
     _Command("skills", "activate / deactivate skills",
-             lambda ctx: _open_skills(ctx.screen, ctx.client, ctx.settings), idle=True),
+             lambda ctx: _open_skills(ctx.screen, ctx.client, ctx.settings)),
     _Command("messages", "view / edit / delete the conversation",
              lambda ctx: _open_messages(ctx.screen, ctx.client, ctx.status)),
     _Command("requests", "the HTTP requests sent to the model server (troubleshooting)",
              lambda ctx: _open_requests(ctx.screen, ctx.tab.shared.requests,
                                         ctx.client.get_info().get("name", ""))),
     _Command("history", "fork back to an earlier point in this conversation",
-             lambda ctx: _open_history(ctx.screen, ctx.client, ctx.status, ctx.jobs, ctx.settings),
-             idle=True),
+             lambda ctx: _open_history(ctx.screen, ctx.client, ctx.status, ctx.jobs, ctx.settings)),
     _Command("prompts", "search your prompt history",
              lambda ctx: _open_prompts(ctx.screen)),
     _Command("continue", "continue the conversation without a new prompt", _continue, idle=True),
-    _Command("agents", "live view of sub-agents",
-             lambda ctx: _open_agents(ctx.screen, ctx.client, ctx.settings,
-                                      ctx.tab.shared.requests, ctx.status)),
+    _Command("agents", "the live agents; Enter attaches this tab to one", _agents),
     _Command("status", "toggle the status panel (Tab): model, cwd, skills, tools, sub-agents",
              lambda ctx: ctx.tab.status_panel.toggle()),
     _Command("pending", "remove queued prompts / steers before they run, or switch one to the other",
              lambda ctx: _open_pending(ctx.screen, ctx.client, ctx.jobs, ctx.tab.pending)),
     _Command("system", "view / edit the system prompt",
-             lambda ctx: _open_system(ctx.screen, ctx.client), idle=True),
+             lambda ctx: _open_system(ctx.screen, ctx.client)),
     _Command("sessions", "load a saved session",
-             lambda ctx: _open_sessions(ctx.screen, ctx.client, ctx.status, ctx.settings), idle=True),
+             lambda ctx: _open_sessions(ctx.screen, ctx.client, ctx.status, ctx.settings)),
     _Command("config", "edit the live session settings",
              lambda ctx: _open_config(ctx.screen, ctx.client, ctx.settings)),
     _Command("theme", "switch the colour theme (saved to config.json)",
@@ -251,6 +320,8 @@ _SESSION_COMMANDS = [
              _paths, takes_arg=True),
     _Command("disallow", "deny tools paths everywhere: comma list replaces, bare shows, '-' clears",
              _paths, takes_arg=True),
+    _Command("name", "name this agent: text sets it, bare shows it, '-' removes it",
+             _name, takes_arg=True),
     _Command("save", "save the session (optional path)", _save, takes_arg=True),
     _Command("load", "load a session file (path)", _load, takes_arg=True, idle=True),
     _Command("clear", "clear the conversation view", _clear, idle=True),

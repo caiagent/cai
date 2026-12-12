@@ -103,7 +103,8 @@ class Settings:
     show_reasoning: bool = True
     tool_result_max_chars: int = 40_000
     # how many recent HTTP requests the TUI remembers for the :requests view
-    # (in memory only, across all its agents and sub-agents); 0 keeps none.
+    # (in memory only, across the agents it launched itself - not their
+    # sub-agents, which are processes of their own); 0 keeps none.
     keep_requests: int = 200
     auto_save_sessions: bool = True
     max_sessions_mb: int = 500
@@ -118,6 +119,14 @@ class Settings:
     default_context_size: int = None
     python_base: str = None
     python_venv: str = None
+    # the defaults an agent is created with when its caller named none (a
+    # flag, a constructor argument): taken once, at construction, the way the
+    # model is. None means "say nothing": no reasoning effort and no
+    # temperature are sent, and a run has no step limit. the config.json keys
+    # of the same names fill these in at load() when init.py left them None.
+    reasoning_effort: str = None
+    temperature: float = None
+    max_steps: int = None
 
 
 def extensions_dir():
@@ -362,7 +371,24 @@ class Environment:
         # only now: an init.py may name a server in cai.sandbox before the
         # line that declares it.
         self.check_sandboxes()
+        self._adopt_run_defaults()
         return self
+
+    def _adopt_run_defaults(self):
+        """settle the run defaults (cai.settings reasoning_effort, temperature,
+        max_steps): one init.py left None takes config.json's key of the same
+        name, and each is checked whichever of the two it came from. raises
+        ValueError naming the setting that cannot be used."""
+        settings = self.settings
+        if settings.reasoning_effort is None:
+            settings.reasoning_effort = config.load_optional("reasoning_effort")
+        if settings.temperature is None:
+            settings.temperature = config.load_optional("temperature")
+        if settings.max_steps is None:
+            settings.max_steps = config.load_optional("max_steps")
+        settings.reasoning_effort = config.check_reasoning_effort(settings.reasoning_effort)
+        settings.temperature = config.check_temperature(settings.temperature)
+        settings.max_steps = config.check_max_steps(settings.max_steps)
 
     # --- registration (the decorators' backing) ---
 

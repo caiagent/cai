@@ -575,10 +575,12 @@ def test_tab_line_numbers_labels_and_marks_the_tabs():
 def test_tab_label_is_the_first_typed_prompt():
     from cai.tui import _tab_label
 
-    assert _tab_label([], "abc123") == "abc123"
+    from cai.origin import first_prompt
+
+    assert _tab_label(None, "", "abc123") == "abc123"
     messages = [{"role": "system", "content": "s"},
                 {"role": "user", "content": "  fix the\n login bug please, it is broken  "}]
-    assert _tab_label(messages, "abc123") == "fix the login bug pleas…"
+    assert _tab_label(None, first_prompt(messages), "abc123") == "fix the login bug pleas…"
 
 
 def test_tab_line_takes_the_top_row_and_shifts_the_viewport():
@@ -690,7 +692,7 @@ def test_every_command_is_defined_once_and_feeds_the_palette():
     names = [command.name for command in _COMMANDS]
     assert len(names) == len(set(names))
     assert [name for name, _help in _PALETTE_COMMANDS] == names
-    assert _PALETTE_ARG_COMMANDS == ("allow", "disallow", "save", "load")
+    assert _PALETTE_ARG_COMMANDS == ("allow", "disallow", "name", "save", "load")
     index = _command_index(_COMMANDS)
     assert index["q"] is index["quit"] and index["qall"] is index["qa"]
 

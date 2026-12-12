@@ -411,9 +411,8 @@ def test_read_control_answered_during_a_running_turn(serve):
     release.set()
 
 
-def test_mutating_control_defers_until_the_turn_ends(serve):
-    # a state-mutating op sent mid-run is queued to the worker: its answer must
-    # arrive only after the turn's RESULT, and the change must have applied.
+def _blocking_agent():
+    """an agent whose turn waits on `release` once it has `started`."""
     started = threading.Event()
     release = threading.Event()
 
@@ -425,22 +424,54 @@ def test_mutating_control_defers_until_the_turn_ends(serve):
                 yield ("done", None, None, {})
             return gen()
 
-    agent = make_agent(api=BlockApi())
+    return make_agent(api=BlockApi()), started, release
+
+
+def _await_result(wire):
+    """read the wire until the running turn's RESULT."""
+    while True:
+        for msg in wire.recv():
+            if msg["type"] == Wire.RESULT:
+                return
+
+
+def test_mutating_control_mid_turn_is_acked_queued_and_applied_after_it(serve):
+    # a state-mutating op sent mid-run is not applied under the run, and the
+    # client is not kept waiting either: it is acknowledged at once as queued,
+    # and has taken effect once the turn is over.
+    agent, started, release = _blocking_agent()
     wire = serve(agent)
     wire.send_submit("hi")
     assert started.wait(2)
-    wire.send_control("set_system_prompt_base", "NEW BASE")
+    assert wire.control("set_system_prompt_base", "NEW BASE") == (True, Wire.QUEUED, None)
+    assert agent.system_prompt_base is None      # the turn is still running
     release.set()
+    _await_result(wire)
+    # an idle agent applies and answers in order: behind the queued change.
+    assert wire.control("set_selected_tools", []) == (True, None, None)
+    assert agent.system_prompt_base == "NEW BASE"
 
-    kinds = []
-    answered = False
-    while not answered:
-        for msg in wire.recv():
-            kinds.append(msg["type"])
-            if msg["type"] != Wire.CONTROL_RESULT: continue
-            assert msg["ok"] is True
-            answered = True
-    assert kinds.index(Wire.RESULT) < kinds.index(Wire.CONTROL_RESULT)
+
+def test_a_queued_control_that_fails_is_reported_on_the_agent(serve):
+    agent, started, release = _blocking_agent()
+    wire = serve(agent)
+    wire.send_submit("hi")
+    assert started.wait(2)
+    value = {"allowed": "/no/such/dir/anywhere", "disallowed": None}
+    assert wire.control("set_paths", value) == (True, Wire.QUEUED, None)
+    release.set()
+    _await_result(wire)
+    assert wire.control("set_selected_tools", []) == (True, None, None)
+    ok, errors, _error = wire.control("drain_errors")
+    assert ok is True
+    assert len(errors) == 1
+    assert "set_paths (queued behind a turn) failed" in errors[0]
+
+
+def test_mutating_control_on_an_idle_agent_is_applied_before_it_is_answered(serve):
+    agent = make_agent()
+    wire = serve(agent)
+    assert wire.control("set_system_prompt_base", "NEW BASE") == (True, None, None)
     assert agent.system_prompt_base == "NEW BASE"
 
 
@@ -452,101 +483,8 @@ def test_control_unknown_op_errs(serve):
 
 
 # --------------------------------------------------------------------------
-# the clone control op: swap the served agent for a branch of itself
+# Agent.clone: an in-process fork of an agent
 # --------------------------------------------------------------------------
-
-def wired_pair(agent):
-    """a WiredAgent served on a background thread + the client-side Wire, with
-    the hub exposed so a test can inspect the (possibly swapped) agent."""
-    server_sock, client_sock = socket.socketpair()
-    wired = WiredAgent(agent, server_sock)
-    thread = threading.Thread(target=wired.serve, daemon=True)
-    thread.start()
-    return wired, Wire(client_sock)
-
-
-def test_clone_op_swaps_in_a_branch_carrying_the_conversation():
-    agent = make_agent(api=FakeApi(chunks=["first"]))
-    wired, wire = wired_pair(agent)
-    run_turn(wire, "one")
-
-    ok, info, error = wire.control("clone")
-    assert ok is True
-    assert error is None
-    assert info["name"] != agent.name          # a fresh identity
-    assert wired.agent is not agent            # the hub serves the branch now
-    assert wired.agent.name == info["name"]
-
-    ok, messages, error = wire.control("get_messages")
-    assert messages[0]["content"] == "one"     # conversation carried over
-    assert messages[-1]["content"] == "first"
-    wired.shutdown()
-
-
-def test_turn_after_clone_lands_on_the_branch_not_the_checkpoint():
-    agent = make_agent(api=FakeApi(chunks=["first"]))
-    wired, wire = wired_pair(agent)
-    run_turn(wire, "one")
-    frozen = len(agent.messages)
-
-    wire.control("clone")
-    wired.agent.api = FakeApi(chunks=["second"])
-    run_turn(wire, "two")
-
-    assert len(agent.messages) == frozen       # the checkpoint never moved
-    assert wired.agent.messages[-1]["content"] == "second"
-    wired.shutdown()
-
-
-def test_clone_op_hands_the_owned_scratch_to_the_branch():
-    agent = make_agent()
-    wired, wire = wired_pair(agent)
-    path = agent.scratch()                     # created -> owned by the original
-
-    ok, _info, error = wire.control("clone")
-    assert ok is True
-    branch = wired.agent
-    assert branch._scratch == path             # same dir, referenced paths survive
-    assert branch._scratch_owned is True       # ownership rode the swap
-    assert agent._scratch_owned is False
-    assert os.path.isdir(path)                 # closing the retiree spared it
-    branch.close()
-    assert not os.path.isdir(path)             # the branch's close deletes it
-    wired.shutdown()
-
-
-def test_clone_op_defers_until_the_turn_ends():
-    started = threading.Event()
-    release = threading.Event()
-
-    class BlockApi:
-        def chat(self, messages, model, **kwargs):
-            started.set()
-            def gen():
-                release.wait(2)
-                yield ("done", None, None, {})
-            return gen()
-
-    agent = make_agent(api=BlockApi())
-    wired, wire = wired_pair(agent)
-    wire.send_submit("hi")
-    assert started.wait(2)
-    wire.send_control("clone")
-    release.set()
-
-    kinds = []
-    answered = False
-    while not answered:
-        for msg in wire.recv():
-            kinds.append(msg["type"])
-            if msg["type"] != Wire.CONTROL_RESULT: continue
-            assert msg["ok"] is True
-            answered = True
-    assert kinds.index(Wire.RESULT) < kinds.index(Wire.CONTROL_RESULT)
-    assert wired.agent is not agent            # swapped only after the turn
-    assert agent.messages[-1]["content"] == "done"
-    wired.shutdown()
-
 
 def test_agent_clone_overrides_take_and_absent_keys_inherit():
     agent = make_agent()
@@ -572,45 +510,30 @@ def test_agent_clone_unknown_override_raises():
         agent.clone(overrides={"frobnicate": 1})
 
 
-def test_clone_op_spec_shapes_the_branch():
-    agent = make_agent(api=FakeApi(chunks=["first"]))
-    wired, wire = wired_pair(agent)
-    run_turn(wire, "one")
-
-    seed = [{"role": "user", "content": "[summary]"}]
-    spec = {}
-    spec["messages"] = seed
-    spec["model"] = "m2"
-    ok, info, error = wire.control("clone", spec)
-    assert ok is True
-    assert wired.agent.model == "m2"
-    ok, messages, error = wire.control("get_messages")
-    assert messages == seed                    # replaced, not carried over
-    wired.shutdown()
-
-
-def test_clone_op_rejects_an_unknown_spec_key_and_keeps_the_incumbent():
-    agent = make_agent()
-    wired, wire = wired_pair(agent)
-    ok, _value, error = wire.control("clone", {"frobnicate": 1})
-    assert ok is False
-    assert "frobnicate" in error
-    assert wired.agent is agent                # no swap on a bad spec
-    wired.shutdown()
-
-
-def test_agent_clone_borrows_scratch_and_carries_the_result_cap():
+def test_agent_clone_gets_its_own_scratch_and_carries_the_result_cap():
     agent = make_agent()
     agent.tool_result_max_chars = 9
     path = agent.scratch()
     branch = agent.clone()
     assert branch.tool_result_max_chars == 9
-    assert branch._scratch == path
-    assert branch._scratch_owned is False      # borrowed: the original owns it
+    own = branch.scratch()
+    assert own != path                         # never the original's
+    assert branch._scratch_owned is True
     branch.close()
-    assert os.path.isdir(path)                 # closing the borrower spares it
+    assert not os.path.isdir(own)
+    assert os.path.isdir(path)                 # the original's is untouched
     agent.close()
     assert not os.path.isdir(path)
+
+
+def test_no_op_swaps_or_reloads_the_agent_behind_a_socket(serve):
+    """clone and load are not wire ops: a socket serves one agent for life,
+    and a client that wants another launches it and connects to that."""
+    wire = serve(make_agent())
+    for op in ("clone", "load"):
+        ok, _value, error = wire.control(op, None)
+        assert ok is False
+        assert "unknown control op" in error
 
 
 # --------------------------------------------------------------------------
@@ -655,7 +578,7 @@ def test_agent_save_load_round_trip(tmp_path):
     assert other.messages is alias
 
 
-def test_control_save_then_load_over_the_wire(serve, tmp_path):
+def test_control_save_writes_a_session_another_agent_loads(serve, tmp_path):
     saver = make_agent()
     saver.set_messages([{"role": "user", "content": "remember me"}])
     save_wire = serve(saver)
@@ -665,12 +588,10 @@ def test_control_save_then_load_over_the_wire(serve, tmp_path):
     assert error is None
     assert written == path
 
-    loader = serve(make_agent())
-    ok, _value, error = loader.control("load", path)
-    assert ok is True
-    assert error is None
-    ok, messages, error = loader.control("get_messages")
-    assert messages == [{"role": "user", "content": "remember me"}]
+    loader = make_agent()
+    loader.load(path)
+    assert loader.name == "wire"               # the file's stem
+    assert loader.get_messages() == [{"role": "user", "content": "remember me"}]
 
 
 def test_control_save_defaults_to_a_sessions_path(serve, tmp_path, monkeypatch):
@@ -798,75 +719,6 @@ def test_agent_client_drives_runs_and_controls_over_the_wire(tmp_path):
         assert client.get_messages()[-1]["content"] == "hi there"
     finally:
         client.close()
-        served.close()
-        thread.join(timeout=5)
-
-
-def test_agent_client_clone_swaps_behind_the_same_socket(tmp_path):
-    from cai.tui import AgentClient
-
-    path = str(tmp_path / "c.sock")
-    agent = make_agent(api=FakeApi(chunks=["hi"]))
-    served = UnixWiredAgent(agent, path)
-    thread = threading.Thread(target=served.serve, daemon=True)
-    thread.start()
-    client = AgentClient(path)
-    try:
-        info = client.clone()
-        assert info["name"] != agent.name
-        assert served.agent.name == info["name"]   # .agent reads through the swap
-        # the same client on the same socket now drives the branch.
-        client.set_model("m2")
-        assert served.agent.model == "m2"
-        assert agent.model == "m"
-    finally:
-        client.close()
-        served.close()
-        thread.join(timeout=5)
-
-
-def test_new_command_swaps_in_an_empty_session_and_leaves_the_old_one(tmp_path):
-    """:new - the tab's agent becomes a fresh branch with no conversation but
-    the same model; the agent left behind keeps its own."""
-    from cai.tui import AgentClient
-    from cai.tui.commands import _new
-
-    class _Screen:
-        history_tree = object()
-        cleared = 0
-
-        def clear_buffer(self):
-            self.cleared += 1
-
-    class _Status:
-        tokens = None
-
-        def set_tokens(self, count):
-            self.tokens = count
-
-    class _Ctx:
-        pass
-
-    path = str(tmp_path / "n.sock")
-    agent = make_agent(api=FakeApi(chunks=["hi"]))
-    agent.messages = [{"role": "user", "content": "old talk"}]
-    served = UnixWiredAgent(agent, path)
-    thread = threading.Thread(target=served.serve, daemon=True)
-    thread.start()
-    ctx = _Ctx()
-    ctx.client = AgentClient(path)
-    ctx.screen = _Screen()
-    ctx.status = _Status()
-    try:
-        _new(ctx)
-        assert served.agent.name != agent.name
-        assert ctx.client.get_messages() == []
-        assert served.agent.model == agent.model
-        assert agent.messages == [{"role": "user", "content": "old talk"}]
-        assert ctx.screen.cleared == 1 and ctx.screen.history_tree is None
-        assert ctx.status.tokens == 0
-    finally:
-        ctx.client.close()
         served.close()
         thread.join(timeout=5)
 

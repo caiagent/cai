@@ -66,6 +66,9 @@ class Wire:
     SUBMIT = "submit"
     CONTROL = "control"
     CONTROL_RESULT = "control_result"
+    # the value of a CONTROL_RESULT for a state change that was not applied
+    # yet: it waits behind a running turn (see cai.wired_agent._DEFERRED_OPS).
+    QUEUED = "queued"
     PROMPT = "prompt"
     REPLY = "reply"
     STEER = "steer"

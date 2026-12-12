@@ -2,11 +2,10 @@
 
 Integration-style but fully offline: a real UnixWiredAgent serves a FakeApi
 agent over a unix socket in tmp_path, the registry is pointed there, and
-tail.run() attaches like any other client. No network, no config, no fzf -
-the picker is exercised with a stubbed subprocess."""
+tail.run() attaches like any other client. No network, no config, no terminal -
+the picker is exercised with the :agents view stubbed."""
 import io
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -17,6 +16,7 @@ from test_wired_agent import FakeApi, make_agent, run_turn_over
 
 from cai import channel
 from cai import tail
+from cai.environment import Settings
 from cai.agents_registry import AgentsRegistry
 from cai.events import Event, EventType
 from cai.wire import Wire
@@ -96,7 +96,7 @@ def test_registry_connect_reaps_only_on_refused(monkeypatch, tmp_path):
 def test_tail_replays_backlog_then_streams_live(monkeypatch, tmp_path):
     _registry_at(monkeypatch, tmp_path)
     # keep the test hermetic: the real settings read imports ~/.config/cai.
-    monkeypatch.setattr(tail, "_show_reasoning", lambda: True)
+    monkeypatch.setattr(tail, "_settings", Settings)
     agent = make_agent(api=FakeApi(chunks=["hello"]))
     served = UnixWiredAgent(agent, str(tmp_path / "a.sock"))
     serve_thread = threading.Thread(target=served.serve, daemon=True)
@@ -136,7 +136,7 @@ def test_tail_replays_backlog_then_streams_live(monkeypatch, tmp_path):
 def test_tail_unknown_agent_fails(monkeypatch, tmp_path, capsys):
     _registry_at(monkeypatch, tmp_path)
     assert tail.run("ghost") == 1
-    assert "no running agent named 'ghost'" in capsys.readouterr().err
+    assert "--tail 'ghost': no agent of that id is being served" in capsys.readouterr().err
 
 
 def test_bare_tail_without_live_agents_says_so(monkeypatch, tmp_path, capsys):
@@ -146,35 +146,38 @@ def test_bare_tail_without_live_agents_says_so(monkeypatch, tmp_path, capsys):
 
 
 # --------------------------------------------------------------------------
-# the fzf picker
+# the picker: the :agents view, the one bare --attach opens
 # --------------------------------------------------------------------------
 
-def test_pick_returns_the_fzf_choice(monkeypatch):
+def test_pick_returns_the_agent_picked_in_the_agents_view(monkeypatch):
+    from cai.tui import pickers
+
+    settings = Settings()
     seen = {}
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        seen["input"] = kwargs.get("input")
-        return subprocess.CompletedProcess(cmd, 0, stdout="beta\n")
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert tail._pick(["alpha", "beta"]) == "beta"
-    assert seen["cmd"][0] == "fzf"
-    assert "alpha\nbeta\n" == seen["input"]
+    def fake_pick(given, requests):
+        seen["settings"] = given
+        return "beta"
+    monkeypatch.setattr(pickers, "_pick_agent", fake_pick)
+    assert tail._pick(["alpha", "beta"], settings) == "beta"
+    assert seen["settings"] is settings
 
 
-def test_pick_cancelled_returns_none(monkeypatch):
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 130, stdout="")
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert tail._pick(["alpha"]) is None
+def test_pick_left_without_a_pick_returns_none(monkeypatch):
+    from cai.tui import pickers
+
+    monkeypatch.setattr(pickers, "_pick_agent", lambda settings, requests: None)
+    assert tail._pick(["alpha"], Settings()) is None
 
 
-def test_pick_without_fzf_lists_names(monkeypatch, capsys):
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError("fzf")
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert tail._pick(["alpha", "beta"]) is None
+def test_pick_without_a_terminal_lists_the_ids(monkeypatch, capsys):
+    from cai.tui import pickers
+
+    def no_terminal(settings, requests):
+        raise OSError("no tty")
+    monkeypatch.setattr(pickers, "_pick_agent", no_terminal)
+    assert tail._pick(["alpha", "beta"], Settings()) is None
     err = capsys.readouterr().err
-    assert "fzf not found" in err
+    assert "no terminal to pick on" in err
     assert "alpha" in err
     assert "beta" in err
 

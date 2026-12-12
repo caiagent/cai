@@ -1,23 +1,22 @@
 """tail: follow a live served agent's conversation from the terminal.
 
-`cai --tail <name>` attaches a read-only wire to the agent's unix socket
-(~/.config/cai/agents/<name>.sock) and prints the conversation as it happens:
+`cai --tail <id>` attaches a read-only wire to the agent's unix socket
+(~/.config/cai/agents/<id>.sock) and prints the conversation as it happens:
 the stored messages first (the backlog), then the run's EVENT broadcast
 streamed live. nothing is ever sent on the wire - no SUBMIT/STEER/INTERRUPT,
 and PROMPT broadcasts are ignored (the owner answers them) - so the tailed
 agent cannot be driven or disturbed from here; a UnixWiredAgent broadcasts to
 every attached wire, and this one may come and go freely.
 
-bare `--tail` offers the live agents in an fzf picker (the fzf binary must be
-on PATH). the flag's tab completion lists the same live agents; a stale
-socket file left by a crash is skipped by both - and reaped by the registry's
-connect() the moment the probe finds it refusing connections.
+bare `--tail` picks the agent from the :agents view, the same picker bare
+`cai --attach` opens. the flag's tab completion lists the same live agents; a
+stale socket file left by a crash is skipped by both - and reaped by the
+registry's connect() the moment the probe finds it refusing connections.
 
 kept import-light on purpose: the CLI dispatches --tail before the heavy LLM
 bootstrap, so tailing (and completing) needs neither config nor an API key."""
 from __future__ import annotations
 
-import subprocess
 import sys
 
 from cai.agents_registry import AgentsRegistry
@@ -185,18 +184,18 @@ def _replay(printer, messages):
             printer.tool_call(name, _stored_call_args(function))
 
 
-def _show_reasoning():
-    """the user's show_reasoning setting, the same one the TUI honors. loading
-    the environment runs extension/init.py registrations - what every CLI run
+def _settings():
+    """the user's cai.settings, the same ones the TUI honors. loading the
+    environment runs extension/init.py registrations - what every CLI run
     does anyway; still no config.json or API key needed. a broken init.py must
     not take a passive tail down with it, so any load failure means the
-    default."""
-    from cai.environment import Environment
+    defaults."""
+    from cai.environment import Environment, Settings
 
     try:
-        return Environment.default().load().settings.show_reasoning
+        return Environment.default().load().settings
     except Exception:
-        return True
+        return Settings()
 
 
 def _control(name, op):
@@ -218,26 +217,21 @@ def _control(name, op):
     return value
 
 
-def _pick(names):
-    """offer `names` in fzf and return the pick - None on cancel, or when the
-    fzf binary is missing (the names are printed so the user can retry with
-    `--tail <name>`)."""
+def _pick(names, settings):
+    """pick one of the live agents `names` in the :agents view (the picker
+    bare `cai --attach` opens) and return its id - None when the view was
+    left without picking one, or when there is no terminal to show it on
+    (the ids are printed so the user can retry with `--tail <id>`)."""
+    from cai.tui.pickers import _pick_agent
+    from cai.tui.requests import RequestStore
+
     try:
-        proc = subprocess.run(["fzf", "--prompt=agent> "],
-                              input="\n".join(names) + "\n",
-                              stdout=subprocess.PIPE,
-                              text=True)
-    except FileNotFoundError:
-        print("fzf not found - live agents:", file=sys.stderr)
+        return _pick_agent(settings, RequestStore(settings))
+    except OSError:
+        print("no terminal to pick on - live agents:", file=sys.stderr)
         for name in names:
             print(f"  {name}", file=sys.stderr)
         return None
-    if proc.returncode != 0:
-        return None
-    pick = proc.stdout.strip()
-    if not pick:
-        return None
-    return pick
 
 
 def _print_msg(printer, msg):
@@ -272,25 +266,29 @@ def _follow(printer, name, wire):
 
 
 def run(name):
-    """the `cai --tail` entry: tail `name`, or pick a live agent when name is
-    empty. returns the process exit code."""
+    """the `cai --tail` entry: tail the agent whose id is `name`, or pick a
+    live agent when name is empty. returns the process exit code."""
+    settings = None
     if not name:
         names = live_names()
         if not names:
             print("no available running agent")
             return 1
-        name = _pick(names)
+        settings = _settings()
+        name = _pick(names, settings)
         if name is None:
             return 1
     try:
         conn = AgentsRegistry.connect(name)
     except OSError:
-        print(f"no running agent named {name!r}", file=sys.stderr)
+        print(f"cai: --tail {name!r}: no agent of that id is being served", file=sys.stderr)
         return 1
     # the stream attaches before the snapshot is read, so a message completing
     # in between renders twice at worst - never gets lost.
     wire = Wire(conn)
-    printer = _Printer(show_reasoning=_show_reasoning())
+    if settings is None:
+        settings = _settings()
+    printer = _Printer(show_reasoning=settings.show_reasoning)
     _replay(printer, _control(name, "get_messages") or [])
     try:
         return _follow(printer, name, wire)

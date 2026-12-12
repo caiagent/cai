@@ -46,6 +46,14 @@ Nothing is defaulted: a missing or incomplete config stops cai with a clear
 message. If `~/.config/cai/SYSTEM.md` or `./SYSTEM.md` exist, they are appended
 to the system prompt (then `--system-prompt`, when given).
 
+`config.json` may also carry `reasoning_effort` (a provider's level, e.g.
+`"high"`), `temperature` and `max_steps`: the defaults an agent starts with,
+the way `model` is. `--reasoning-effort` / `--temperature` / `--max-steps`
+override them for a run, and a loaded session keeps the values it was saved
+with. `cai.settings` attributes of the same names (see *init.py* below) win
+over the file. Left out, no reasoning effort or temperature is sent and a run
+has no step limit.
+
 ### Themes
 
 `:theme` (also in the Ctrl-P palette) picks the TUI's colour theme: each one is
@@ -108,6 +116,13 @@ cai.settings.auto_save_sessions = True
 cai.settings.skills.append("fs")                  # auto-activated on CLI runs
 cai.settings.tools.append("github__search_issues")
 
+# run defaults - what an agent starts with unless a flag
+# (--reasoning-effort / --temperature / --max-steps) says otherwise. the same
+# three keys can be set in config.json instead.
+cai.settings.reasoning_effort = "high"
+cai.settings.temperature = 0.2
+cai.settings.max_steps = 50
+
 # any config.json field can be shadowed from here: a non-None cai.settings
 # attribute of the same name wins over the file (model, base_url, ssl_verify,
 # default_context_size, python_base, python_venv).
@@ -164,10 +179,34 @@ Three stream modes ride the same flags:
 
 ```sh
 cai --tail worker            # follow a live agent's conversation, read-only
-cai --tail                   # no name: pick a live agent with fzf
+cai --tail                   # no id: pick a live agent from the :agents view
 tail -f app.log | cai --watch -- what broke?   # run the prompt on each settle
 cat urls.txt | cai --line-by-line --cores 4 -- is this site up?  # map over lines
 ```
+
+`cai --headless ID` is the other end of those sockets: it builds an agent from
+the usual flags (`--model`, `--skill`, `--tool`, `--system-prompt`, ...),
+serves it headless at `~/.config/cai/agents/ID.sock` (bare `--headless`
+generates the id) and takes every prompt over the wire, from any number of
+clients. It autosaves its session like the TUI does and runs until it is
+killed - the wire's `kill` op, SIGTERM or Ctrl-C - removing its socket on the
+way out. A turn it is running is its own: a client that submitted a prompt and
+disconnected does not end it.
+
+`--name TEXT` gives the agent a display name from the start - in the TUI, a
+one-shot run or `--headless` alike; `:name` changes it later. It is a label
+only: an agent is always pointed at by its id, which is what `--headless`,
+`--attach`, `--tail` and `--child-of` take.
+
+`cai --attach ID` opens the TUI on such an agent - or on any other that is
+being served - without launching one of its own; quitting only detaches. Bare
+`cai --attach` opens the `:agents` view to pick one, and exits if none is
+picked; bare `cai --tail` picks the same way.
+
+A one-shot run (`cai -p ...`) serves its agent on a socket too, for as long as
+it runs: it shows in `:agents`, can be attached to, and can launch sub-agents.
+Its questions still go to its own terminal. The socket is removed when the run
+ends.
 
 `--tail` attaches to a served agent's unix socket (`~/.config/cai/agents/`)
 and prints the conversation as it happens — the backlog first, then the live
@@ -190,8 +229,25 @@ interactive TUI; `-i` forces it. It is vim-modal, with `:`-commands for the
 session: `:models`, `:messages`, `:requests` (the HTTP requests sent to the
 model server - status, timing, headers, body - kept in memory only, for
 troubleshooting; `cai.settings.keep_requests` sets how many, default 200, 0
-for none), `:history`, `:sessions`, `:save`, `:load`,
+for none; only the agents this TUI launched itself are covered - a sub-agent
+or an attached `cai --headless` agent sends its requests from its own
+process), `:history`, `:sessions`, `:save`, `:load`,
+`:name` (give the agent a display name: `:name login fix` sets it, bare
+`:name` shows it, `:name -` removes it. the name labels its tab, leads its row
+in `:agents` and `:sessions` - where it is searchable - and is saved in its
+session file as `display_name`; the agent's id, socket and file name do not
+change, and a `:new` session or a cloned tab starts without one),
 `:tools`, `:skills`, `:pwd` (print the agent's working directory),
+`:agents` (the live agents as a tree - this session, its sub-agents, any
+`cai --headless` agent, any one-shot run in flight - with a preview of each
+conversation; Enter attaches the current tab to one: the tab now shows that
+agent, so you can read it, prompt it, steer it with `!text`, Ctrl-C its run,
+answer its questions and use `:messages` / `:tools` / `:skills` on it. the
+agent the tab was on is not closed: it keeps running whatever it was doing,
+stays in the tree to come back to, and ends when the TUI quits. `:q` on an
+agent served elsewhere only detaches and the agent runs on; Ctrl-K in the
+tree interrupts one. a finished agent opens as its saved transcript,
+read-only),
 `:status` (Tab: a framed status window in the middle of the
 conversation - model, working directory, each active skill with the MCP
 servers behind its tools, the sandbox each server runs behind (or `no
@@ -263,9 +319,18 @@ and opening at the cursor, so `EDITOR=code` works as is.
   a `SlotContext` (`ctx.agent`, `ctx.skill`) and should be fast — it runs
   every turn, and content that changes between turns invalidates prompt-prefix
   caching. See `examples/extensions/memory` for the pattern.
-- The `subagents` skill gives the agent launch / wait / list / kill tools;
-  each child runs on its own unix socket with a reduce-only subset of the
-  parent's tools. A finished child's answer is steered into the parent as a
+- The `subagents` skill gives the agent launch / wait / list / kill tools.
+  Each child is an agent in a process of its own - `cai --headless ID
+  --child-of PARENT_ID`, served on its own unix socket like any other, so `:agents`
+  and `--tail` attach to it - with a reduce-only subset of the parent's tools
+  and skills, handed over by name: a tool that exists only as a Python
+  callable passed to `Agent(tools=[...])` cannot cross and is reported
+  dropped. The child uses the parent's endpoint, working directory, path
+  grants (as they stand at launch) and scratch directory, loads the install's
+  hooks itself, and exits once the parent agent is gone (so only a served
+  agent - the TUI's, a `cai --headless` one, a one-shot run - can launch
+  sub-agents; an SDK `Agent` nobody serves cannot); the parent can kill it at
+  any time. A finished child's answer is steered into the parent as a
   `user` message carrying a local `_origin` key (`"subagent:<name>"`): the
   key never reaches the provider - the model reads the content wrapped in a
   `[sub-agent report]` envelope instead - while the TUI, `--tail`, and your
@@ -398,8 +463,8 @@ mutation to an example):
 - `focus` — a `before_turn` hook narrowing the tool selection.
 - `compact` — context compaction as a `:compact` command plus an `after_turn`
   auto-compact hook, in one `init.py`.
-- `checkpoint` — `:checkpoint`, a session checkpoint: save the session, then swap the
-  served agent for a fresh branch of itself and keep going.
+- `checkpoint` — `:checkpoint`, a session checkpoint: save the session, then
+  leave it for a fresh branch of itself - a new agent - and keep going.
 - `summarize` — `:summarize`, branch and continue reduced: checkpoint, branch,
   and carry forward only a one-message summary of the session.
 - `memory` — a persistent note store the model reads for free: a

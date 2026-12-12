@@ -1,24 +1,17 @@
-"""Tests for the read-only attach path of the :agents view.
+"""Tests for the read-only scrollback path of the :agents view.
 
-_AttachView is the write(text, kind=, block=) surface the attach overlay
+_AttachView is the write(text, kind=, block=) surface the scrollback overlay
 paints from - the same contract Screen offers, so the shared renderers
-(tui._replay_messages, tui._Transcript) paint into it unchanged. _attach_agent
-mirrors a served agent over a second wire: the stored conversation first, then
-the run's EVENT broadcast - without ever driving the agent. The overlay's tty
-loop is not under test (it needs a terminal); a fake screen stands in for it
-and drives the drain callback directly.
+(tui._replay_messages, tui._Transcript) paint into it unchanged. It is how a
+FINISHED agent's saved session is shown; a live one is attached to as a tab
+(see test_attached_tab.py).
 """
 import threading
 
-from test_wired_agent import UsageApi, make_agent, run_turn_over
-
-from cai import channel
 from cai.environment import Settings
 from cai.screen.ansi import ansi_strip
 from cai.screen.screen import Screen
-from cai.tui import _AttachView, _attach_agent, _replay_messages
-from cai.wire import Wire
-from cai.wired_agent import UnixWiredAgent
+from cai.tui import _AttachView, _replay_messages
 
 
 def _plain_text(view):
@@ -67,91 +60,6 @@ def test_attach_view_rewraps_to_a_new_width():
     wide = view.line_count()
     view.rewrap(40)
     assert view.line_count() > wide
-
-
-# --------------------------------------------------------------------------
-# _attach_agent: the read-only mirror over the wire
-# --------------------------------------------------------------------------
-
-class _OverlayScreen:
-    """just enough of a Screen for _attach_agent: the width the view wraps at,
-    and a prompt_attach_overlay that - instead of painting a tty - submits one
-    more turn through the driver wire and drains the broadcast into the view
-    until the streamed answer shows."""
-
-    cols = 80
-
-    def __init__(self, driver, answer):
-        self._driver = driver
-        self._answer = answer
-        self.view = None
-
-    def prompt_attach_overlay(self, view, *, title, watch=None, drain_fn=None,
-                              kill_fn=None, ctx_fn=None, status_fn=None):
-        self.view = view
-        self.status = status_fn(30, 100)
-        self.ctx_before = ctx_fn()
-        self._driver.send_submit("two")
-        while self._answer not in _plain_text(view) or ctx_fn() == self.ctx_before:
-            assert drain_fn() is True
-        self.ctx_after = ctx_fn()
-
-
-def _patch_registry(tmp_path, monkeypatch):
-    from cai.agents_registry import AgentsRegistry
-
-    def _sock_path(name):
-        return str(tmp_path / f"{name}.sock")
-
-    monkeypatch.setattr(AgentsRegistry, "sock_path", staticmethod(_sock_path))
-    return _sock_path
-
-
-def test_attach_agent_mirrors_snapshot_then_live_stream(tmp_path, monkeypatch):
-    sock_path = _patch_registry(tmp_path, monkeypatch)
-    agent = make_agent(api=UsageApi(chunks=["echo"], totals=[100, 250]))
-    served = UnixWiredAgent(agent, sock_path(agent.name))
-    thread = threading.Thread(target=served.serve, daemon=True)
-    thread.start()
-    driver = channel.connect(sock_path(agent.name))
-    driver_wire = Wire(driver)
-    stops = []
-
-    try:
-        assert run_turn_over(driver_wire, "one") == "echo"
-
-        node = {}
-        node["id"] = agent.name
-        node["name"] = agent.name
-        screen = _OverlayScreen(driver_wire, "> two")
-        assert _attach_agent(screen, node, Settings(), stops.append, None,
-                             lambda model: 1000) is True
-        assert screen.ctx_before == "ctx 10% (100/1000)"
-        assert screen.ctx_after == "ctx 25% (250/1000)"
-
-        text = _plain_text(screen.view)
-        assert "> one" in text          # the snapshot, replayed before streaming
-        assert "> two" in text          # the live turn, streamed off the broadcast
-        assert stops == []              # never killed, never driven
-        # the watcher sent nothing on its wire: both turns belong to the driver.
-        ok, messages, _error = driver_wire.control("get_messages")
-        assert ok is True
-        roles = []
-        for message in messages:
-            roles.append(message["role"])
-        assert roles == ["user", "assistant", "user", "assistant"]
-    finally:
-        driver.close()
-        served.close()
-        thread.join(timeout=5)
-
-
-def test_attach_agent_falls_back_when_the_socket_is_gone(tmp_path, monkeypatch):
-    _patch_registry(tmp_path, monkeypatch)
-    node = {}
-    node["id"] = "ghost"
-    node["name"] = "ghost"
-    assert _attach_agent(None, node, Settings(), None, None) is False
 
 
 # --------------------------------------------------------------------------
@@ -308,22 +216,3 @@ def test_attach_overlay_tab_shows_the_status_panel_and_the_next_key_closes_it(ca
     assert "PANEL" in seen[3]
     assert "PANEL" not in seen[4]               # Esc closed the panel, not the view
     assert "line000" in seen[4]
-
-
-def test_agent_status_lines_reads_a_live_agent_over_its_socket(tmp_path, monkeypatch):
-    from cai.tui.status import _agent_status_lines
-
-    sock_path = _patch_registry(tmp_path, monkeypatch)
-    agent = make_agent(api=UsageApi())
-    served = UnixWiredAgent(agent, sock_path(agent.name))
-    thread = threading.Thread(target=served.serve, daemon=True)
-    thread.start()
-    try:
-        lines = _agent_status_lines(agent.name, 30, 100)
-    finally:
-        served.close()
-        thread.join(timeout=2)
-    text = ansi_strip("\n".join(lines))
-    assert "status" in text
-    assert agent.model in text
-    assert _agent_status_lines("no-such-agent", 30, 100) is None

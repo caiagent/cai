@@ -7,9 +7,11 @@ recent records, in memory only, and the :requests view reads them back. So
 what is kept, and how much, is the TUI's business alone - an SDK or headless
 run registers no such hook and keeps nothing.
 
-One store serves the whole TUI: every tab's agent, and every sub-agent they
-launch (a child inherits its parent's hooks), reports here, each record filed
-under the name of the agent that sent it."""
+One store serves the whole TUI: every agent it launched itself - each tab's
+own - reports here, each record filed under the name of the agent that sent
+it. An agent served by another process is not among them: a sub-agent (a
+process of its own, cai.subagent) or a `cai --headless` agent a tab is merely
+attached to never runs this hook, so its requests are not kept."""
 import threading
 
 from collections import deque

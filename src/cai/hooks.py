@@ -182,7 +182,7 @@ class HooksRegistry:
             return
 
     def pairs(self):
-        """the (event, fn) pairs a child/clone would inherit."""
+        """the (event, fn) pairs a clone would inherit."""
         out = []
         for event, fn in self._entries:
             out.append((event, fn))

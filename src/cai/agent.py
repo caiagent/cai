@@ -82,6 +82,17 @@ def _new_name():
     return name
 
 
+def _clean_display_name(text):
+    """a display name as it is kept: on one line, whitespace collapsed, or
+    None for one that says nothing (None, empty, blank)."""
+    if text is None:
+        return None
+    text = " ".join(str(text).split())
+    if not text:
+        return None
+    return text
+
+
 def _trim_dispatch(dispatch, limit):
     """wrap a tool dispatcher so any result longer than `limit` chars is trimmed
     to it, with a marker noting how much was dropped, before it reaches the model
@@ -172,10 +183,12 @@ class Agent:
     _scratch = None
     _scratch_owned = False
     tokens = 0
+    display_name = None
 
     def __init__(self,
                  *,
                  name=None,
+                 display_name=None,
                  model=None,
                  api=None,
                  env=None,
@@ -191,7 +204,7 @@ class Agent:
                  tool_result_max_chars=None,
                  stream=True,
                  scratch=None):
-        # only read config/key for a default the caller didn't supply - a child
+        # only read config/key for a default the caller didn't supply - an
         # agent given both a model and an api never touches the disk.
         cfg = None
         if model is None or api is None:
@@ -203,18 +216,32 @@ class Agent:
                             config.load_api_key(),
                             ssl_verify=config.load_optional("ssl_verify", True))
 
+        # name is the agent's id - its socket, its session file's stem, what
+        # a parent and its sub-agents link by. display_name is what the user
+        # calls the agent: free text, shown in place of the id wherever a
+        # human reads it, that can change at any time (set_display_name) and
+        # names nothing on disk.
         self.name = name
+        self.display_name = _clean_display_name(display_name)
         self.model = model
         self.api = api
         # the install catalogue this agent resolves tools/skills/hooks against:
         # the caller's env, else the process default (empty until a frontend
-        # loads it). a sub-agent / clone inherits its parent's explicitly.
+        # loads it). a clone inherits its source's explicitly; a sub-agent is
+        # a process of its own and loads the install itself.
         self.env = env or Environment.default()
         # an env that was never load()ed (SDK use) is checked here instead.
         self.env.check_sandboxes()
         self._system_prompt = system_prompt   # base; combined with skills on demand
         self._hooks = hooks   # [(event, fn), ...] or None; turned into a HooksRegistry per run
         self._ui = ui         # UI hooks prompt through; None -> NULL_UI in call_llm
+        # what a run asks the model for. one the caller did not supply takes
+        # the env's default (cai.settings, which a frontend's load() fills
+        # from config.json) here, once - the way model takes the config's.
+        # None in the end means nothing is sent, and no step limit.
+        if reasoning_effort is None: reasoning_effort = self.env.settings.reasoning_effort
+        if temperature is None: temperature = self.env.settings.temperature
+        if max_steps is None: max_steps = self.env.settings.max_steps
         self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.max_steps = max_steps
@@ -240,8 +267,8 @@ class Agent:
         # the session scratch directory: one place tools exchange binary/bulky
         # intermediates as files (handed to every local MCP spawn as
         # CAI_SCRATCH). scratch= is an existing directory to use instead of
-        # creating one - a sub-agent inherits its parent's, so a path it
-        # reports outlives it - and is never deleted here; an agent that
+        # creating one - a sub-agent is handed its parent's (--scratch), so a
+        # path it reports outlives it - and is never deleted here; an agent that
         # creates its own owns it and removes it on close(). not persistent:
         # a saved session does not keep it.
         self._scratch = scratch
@@ -250,9 +277,9 @@ class Agent:
 
         # registers the env's agent-bound tools (the sub-agent tools by default).
         # override=True so these bind to *this* agent even if a tool of the same
-        # name was inherited from a parent (a child's launch_agent must drive the
-        # child, not the parent). the env is the composition root here: the core
-        # Agent never names the feature layers above it.
+        # name was carried over from another (a clone's launch_agent must drive
+        # the clone, not its source). the env is the composition root here: the
+        # core Agent never names the feature layers above it.
         for tool in self.env.agent_tools(self):
             self.tools_registry.register(tool, override=True)
 
@@ -322,8 +349,8 @@ class Agent:
         that failed to load and was skipped, ...) and keep it for
         drain_errors, so a front end can show the user what went wrong. the
         queue lives on the env, so it also holds what failed before any
-        agent existed (an extension that did not import) and what a
-        sub-agent sharing the env reported."""
+        agent existed (an extension that did not import) and what another
+        agent sharing the env (a clone, another tab) reported."""
         self.env.report_error(message)
 
     def drain_errors(self):
@@ -462,6 +489,20 @@ class Agent:
         self.messages = messages
         self._fire_messages_event(HookEvent.MESSAGES_MUTATED)
 
+    def set_display_name(self, display_name):
+        """call the agent `display_name` from now on - the label its tab, the
+        :agents tree and the :sessions picker show in place of its id. None
+        or a blank string takes the name away. the agent's id (name) does not
+        change, so neither does its socket nor its session file; the display
+        name is saved inside that file. an idle agent announces the change
+        the way a conversation edit is announced, so autosave writes it down
+        at once; one that is mid-run leaves that to the run, which saves on
+        its own thread at its next step. returns the name as kept."""
+        self.display_name = _clean_display_name(display_name)
+        if not self.busy():
+            self._fire_messages_event(HookEvent.MESSAGES_MUTATED)
+        return self.display_name
+
     def set_system_prompt_base(self, base):
         """replace the base system prompt in memory; the system_prompt property
         recomposes it with the active skills on the next read, so this is all the
@@ -471,13 +512,16 @@ class Agent:
     @property
     def system_prompt_base(self):
         """the user-supplied base prompt (no skills folded in) - what
-        set_system_prompt_base writes and a child/clone inherits."""
+        set_system_prompt_base writes, a clone inherits, and a sub-agent is
+        handed on its command line."""
         return self._system_prompt
 
     @property
     def hooks(self):
         """the caller-supplied [(event, fn), ...] hooks (None when none) - what
-        a child/clone inherits; the env's hooks ride along via env, not here."""
+        a clone inherits; the env's hooks ride along via env, not here. a
+        sub-agent gets neither: it is a process of its own and loads the
+        install's hooks itself."""
         return self._hooks
 
     def set_ui(self, ui):
@@ -508,10 +552,14 @@ class Agent:
         one is given), its own interrupt Event, and an empty children list, so
         its autosave file and any sub-agents it launches are its own. function
         tools carry over by callable and MCP tools by name (the clone spawns its
-        own servers on first use), the way a sub-agent inherits a parent's tools.
-        the scratch directory is borrowed, also the sub-agent convention: the
-        cloned conversation can reference paths inside it, so the branch must
-        keep seeing them; this agent still owns (and deletes) it.
+        own servers on first use). the display name is not carried over:
+        the clone is another agent, and two of one name in a list cannot be
+        told apart.
+        the scratch directory is NOT carried over: every agent has its own,
+        created on first use, so one agent's intermediates are never another's
+        to read or overwrite - a path in the cloned conversation that points
+        into this agent's scratch is simply not there for the clone. (only a
+        sub-agent shares a scratch, its parent's, handed over at launch.)
         the messages are assigned directly rather than through set_messages so no
         MESSAGES_MUTATED hook fires on the fresh clone - the branch persists on
         its first run, not at the moment it is forked.
@@ -550,8 +598,7 @@ class Agent:
                       temperature=overrides.get("temperature", self.temperature),
                       max_steps=overrides.get("max_steps", self.max_steps),
                       tool_result_max_chars=self.tool_result_max_chars,
-                      stream=self.stream,
-                      scratch=self._scratch)
+                      stream=self.stream)
         if "messages" in overrides:
             clone.messages = list(overrides["messages"] or [])
         else:
@@ -586,7 +633,8 @@ class Agent:
                                                 reasoning_effort=self.reasoning_effort,
                                                 temperature=self.temperature,
                                                 max_steps=self.max_steps,
-                                                children=children)
+                                                children=children,
+                                                display_name=self.display_name)
         SessionsRegistry.write_flow(path, payload)
         return path
 
@@ -605,6 +653,7 @@ class Agent:
         self.name = os.path.splitext(os.path.basename(path))[0]
         # restore the flow's sub-agent ids so re-saving keeps the nesting.
         self.children = list(payload.get("children") or [])
+        self.display_name = _clean_display_name(payload.get("display_name"))
         settings = payload.get("settings") or {}
         messages = list(payload.get("messages") or [])
         # the agent owns the composed prompt; drop a stored leading system msg.
@@ -615,9 +664,14 @@ class Agent:
         self.set_selected_skills(settings.get("skills") or [])
         self.set_selected_tools(settings.get("selected_tools") or [])
         self.set_model(settings.get("model"))
-        self.reasoning_effort = settings.get("reasoning_effort")
-        self.temperature = settings.get("temperature")
-        self.max_steps = settings.get("max_steps")
+        # like the model: a value the session did not save leaves the
+        # agent's current one (its default) in place.
+        if settings.get("reasoning_effort") is not None:
+            self.reasoning_effort = settings.get("reasoning_effort")
+        if settings.get("temperature") is not None:
+            self.temperature = settings.get("temperature")
+        if settings.get("max_steps") is not None:
+            self.max_steps = settings.get("max_steps")
         # mutate in place so any external alias keeps pointing at live state.
         self.messages[:] = messages
         self._fire_messages_event(HookEvent.MESSAGES_LOADED)
@@ -676,6 +730,12 @@ class Agent:
             # another run won the start race; it drains the queue for us.
             pass
         return True
+
+    def busy(self):
+        """whether a run is in flight on this agent right now. a client that
+        attaches to a served agent reads it (get_info) to learn the state it
+        walked in on, since the stream only announces what happens next."""
+        return self._run_lock.locked()
 
     def steer_pending(self):
         """whether steered texts are queued with no run consuming them - i.e. a
@@ -891,8 +951,10 @@ class Run(RunHandle):
                  max_steps=None,
                  tool_result_max_chars=None,
                  stream=True,
-                 strict_format=None):
-        agent = Agent(model=model,
+                 strict_format=None,
+                 display_name=None):
+        agent = Agent(display_name=display_name,
+                      model=model,
                       api=api,
                       env=env,
                       system_prompt=system_prompt,

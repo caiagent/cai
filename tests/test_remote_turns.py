@@ -190,7 +190,10 @@ def test_local_turn_after_a_remote_one_is_not_confused_by_stale_output(tmp_path)
         thread.join(timeout=5)
 
 
-def test_worker_exits_when_the_stream_closes(tmp_path):
+def test_worker_outlives_its_stream_until_the_tab_closes(tmp_path):
+    # the agent going away marks the worker lost but does not end it: the tab
+    # may yet be attached to another agent (the client moved), which the
+    # worker then takes up. closing the tab is what ends it.
     served, thread = _serve(tmp_path, FakeApi())
     client = AgentClient(served.path)
     screen = FakeScreen()
@@ -198,7 +201,12 @@ def test_worker_exits_when_the_stream_closes(tmp_path):
     worker, jobs = _worker(client, screen, FakeStatus(), stop, FakePending())
     served.close()
     thread.join(timeout=5)
+    deadline = time.monotonic() + 5
+    while not worker.lost and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert worker.lost
+    assert worker.is_alive()
+    stop.set()
     worker.join(timeout=5)
     assert not worker.is_alive()
-    stop.set()
     client.close()

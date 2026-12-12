@@ -1,8 +1,8 @@
 # summarize — an example cai extension
 
-Summarize and continue: **`:summarize`** checkpoints the session, swaps the
-served agent for a fresh branch of itself, and replaces the branch's
-conversation with a single summary of everything so far — one LLM call. You
+Summarize and continue: **`:summarize`** checkpoints the session and leaves it
+for a fresh branch of itself — a new agent whose conversation is a single
+summary of everything so far — one LLM call. You
 keep working in a near-empty context that still knows what happened; the full
 session stays frozen in the checkpoint, back via `:sessions` (or
 `:load <path>`).
@@ -36,8 +36,8 @@ branch shaped in the clone's spec:
   briefing. Runs FIRST, so a failed LLM call leaves the session untouched.
 - `ctx.client.save(None)` — persist the full session to `<name>.flow` (the
   checkpoint).
-- `ctx.client.clone({"messages": [seed]})` — the `clone` op: the server swaps
-  its agent for a branch behind the same socket, its conversation replaced by
+- `ctx.client.clone({"messages": [seed]})` — launch a new agent as a branch
+  and move the tab to it, its conversation replaced by
   the one seed message per the spec (a key present overrides, an absent one
   inherits — model, tools, skills, and the rest carry over). Autosave
   continues under the branch's new name, so the checkpoint file stays frozen.

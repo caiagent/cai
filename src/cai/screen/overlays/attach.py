@@ -1,14 +1,14 @@
-"""Live attach view: a full-screen, read-only mirror of another agent's
+"""Scrollback view: a full-screen, read-only view of a finished agent's
 conversation.
 
-The caller (tui._attach_agent) owns all wire traffic; this module is pure
-presentation. It receives `view` - the already-rendered conversation
+A live agent is attached to as a tab (tui._Tab.attach), a full client;
+this view is for one that is gone - its saved session, replayed. The caller
+(tui._open_agents) hands it `view`, the already-rendered conversation
 (tui._AttachView, the same write(text, kind=, block=) surface Screen offers,
-so the shared renderers paint into it) - plus `watch`, the socket carrying
-the watched agent's EVENT broadcast, and `drain_fn`, called whenever that
-socket is readable (it decodes and appends to the view; False means EOF -
-the agent tore down). Nothing here ever writes to the socket, so the watched
-agent cannot be driven from this view - read-only by construction.
+so the shared renderers paint into it). It can also follow a live stream -
+`watch`, a socket carrying an agent's EVENT broadcast, and `drain_fn`, called
+whenever that socket is readable (it decodes and appends to the view; False
+means EOF) - and never writes to that socket.
 
 Keys: j/k scroll (wheel too), gg/G jump (G re-follows the tail), Ctrl-U/D
 half-page, PgUp/PgDn page, Tab toggles the watched agent's status panel (the

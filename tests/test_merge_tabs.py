@@ -135,6 +135,7 @@ class _FakeTab:
         self.server = _Server(agent)
         self.client = _Client(agent)
         self.screen = _FakeScreen()
+        self.label = agent.name
         self.stop = threading.Event()
         self.todo = collections.deque()
         self.closed = False

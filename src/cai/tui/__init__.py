@@ -8,7 +8,7 @@ main thread owns the terminal and blocks in Screen.prompt(); a worker thread
 SUBMITs prompts over the client's streaming connection and renders the EVENT/RESULT
 stream into the viewport - draining it at all times, so a turn another client
 submits or steers on the same socket renders here too. Control ops (messages,
-tools, skills, model, save, load) go over a separate, lock-guarded control
+tools, skills, model, save) go over a separate, lock-guarded control
 connection.
 
 The status line follows the reference's pattern: the worker only updates raw
@@ -83,7 +83,6 @@ from cai.tui.status import (  # noqa: F401
 )
 from cai.tui.pickers import (  # noqa: F401
     _PREVIEW_MESSAGES,
-    _attach_agent,
     _bool_setting,
     _conversation_tail,
     _history_node_color,
@@ -120,6 +119,8 @@ from cai.tui.commands import (  # noqa: F401
     _continue,
     _dispatch,
     _load,
+    _name,
+    _name_command,
     _palette_entries,
     _paths,
     _paths_command,

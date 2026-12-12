@@ -6,6 +6,7 @@ import logging
 import queue
 import select
 import threading
+import time
 
 from cai import usage
 from cai.channel import connect
@@ -33,16 +34,48 @@ class AgentClient:
     """drives a served agent purely over the wire. a streaming connection carries
     runs (SUBMIT and the EVENT/RESULT stream the worker drains); a separate,
     lock-guarded control connection carries the request/response state ops. the
-    TUI talks to the agent only through this, so the very same surface drives a
-    local served agent today and a remote one over --attach later."""
+    TUI talks to the agent only through this, so the very same surface drives
+    an agent this process serves and one served elsewhere.
 
-    def __init__(self, path):
+    a client is not tied to one agent for life: move() points it at another
+    socket. that is how a session is left for a new one - :new, :load, a
+    checkpoint - since an agent behind a socket never changes into another:
+    the tab launches the new agent and moves its client over. `tab` is the
+    tab this client belongs to, which does that launching (see load, clone);
+    a bare client (no tab) can do everything but those two."""
+
+    def __init__(self, path, tab=None):
+        self._tab = tab
+        self.path = path        # the socket this client is on (follows move)
         self.stream = Wire(connect(path))
         self._ctrl = Wire(connect(path))
         self._ctrl_lock = threading.Lock()
         # control ops the agent refused, waiting for drain_errors to hand
         # them to the screen alongside the agent's own.
         self._failed = []
+
+    def move(self, path):
+        """point this client at the agent served at `path`, closing the
+        connections to the one it was on. both new connections are made
+        first, so a path nobody serves raises OSError and changes nothing.
+        the worker notices the new stream on its next pump."""
+        stream = Wire(connect(path))
+        try:
+            ctrl = Wire(connect(path))
+        except OSError:
+            stream.channel.close()
+            raise
+        with self._ctrl_lock:
+            old_stream = self.stream
+            old_ctrl = self._ctrl
+            self.stream = stream
+            self._ctrl = ctrl
+            self.path = path
+        for wire in (old_stream, old_ctrl):
+            try:
+                wire.channel.close()
+            except OSError:
+                pass
 
     def submit(self, text):
         self.stream.send_submit(text)
@@ -68,9 +101,13 @@ class AgentClient:
     def _call(self, op, value=None):
         """one request/response control op, serialized so the worker's token
         polls never interleave with a main-thread overlay op on the one
-        control connection. returns the op's value, or None on failure."""
+        control connection. returns the op's value, or None on failure - a
+        dead socket (an agent served elsewhere that finished) included."""
         with self._ctrl_lock:
-            ok, result, error = self._ctrl.control(op, value)
+            try:
+                ok, result, error = self._ctrl.control(op, value)
+            except OSError:
+                ok, result, error = False, None, "disconnected"
         if not ok:
             self._control_failed(op, error)
             return None
@@ -111,6 +148,13 @@ class AgentClient:
     def set_messages(self, messages):
         self._call("set_messages", messages)
 
+    def _change(self, op, value):
+        """a state change the agent applies between turns. returns True when
+        it was only queued - a turn is running, and the change lands when it
+        ends - and False when it is applied (or failed, which is queued for
+        the screen like any refused op)."""
+        return self._call(op, value) == Wire.QUEUED
+
     def get_selected_tools(self):
         return self._call("get_selected_tools") or []
 
@@ -118,7 +162,8 @@ class AgentClient:
         return self._call("get_available_tools") or []
 
     def set_selected_tools(self, names):
-        self._call("set_selected_tools", names)
+        """select exactly these tools; True when queued behind a turn (_change)."""
+        return self._change("set_selected_tools", names)
 
     def get_selected_skills(self):
         return self._call("get_selected_skills") or []
@@ -136,7 +181,8 @@ class AgentClient:
         return self._call("get_tool_processes") or {}
 
     def set_selected_skills(self, names):
-        self._call("set_selected_skills", names)
+        """activate exactly these skills; True when queued behind a turn (_change)."""
+        return self._change("set_selected_skills", names)
 
     def drain_errors(self):
         """the errors the agent recovered from (a tool that failed to load,
@@ -156,39 +202,57 @@ class AgentClient:
 
     def set_paths(self, allowed=None, disallowed=None):
         """change the path policy: each side is the flag's comma list ("" clears),
-        None leaves it alone. returns the error text, or None when it went."""
+        None leaves it alone. returns (error, queued): the error text or None
+        when it went, and whether it was only queued behind a running turn -
+        where a bad entry is reported later, with the agent's other errors."""
         value = {}
         value["allowed"] = allowed
         value["disallowed"] = disallowed
         with self._ctrl_lock:
-            ok, result, error = self._ctrl.control("set_paths", value)
+            try:
+                ok, result, error = self._ctrl.control("set_paths", value)
+            except OSError:
+                ok, result, error = False, None, "disconnected"
         if ok:
-            return None
-        return error or "set_paths failed"
+            return None, result == Wire.QUEUED
+        return error or "set_paths failed", False
 
     def set_system_prompt_base(self, base):
-        self._call("set_system_prompt_base", base)
+        """replace the base system prompt; True when queued behind a turn (_change)."""
+        return self._change("set_system_prompt_base", base)
+
+    def set_display_name(self, display_name):
+        """call the agent `display_name` (None or blank: by its id again).
+        returns the name as the agent kept it, None when it has none now."""
+        return self._call("set_display_name", display_name)
 
     def save(self, path):
         return self._call("save", path)
 
     def clone(self, spec=None):
-        """swap the served agent for a fresh branch of itself (the 'clone' op).
-        the socket and this client stay put - only the agent behind them
-        changes. spec is an optional overrides dict of the branch's nameable
-        state (model, system_prompt, messages, tools, skills,
-        reasoning_effort, temperature, max_steps): a key present overrides -
-        even with a None/empty value - and an absent key inherits, so
-        clone({'messages': [...]}) is 'replace with fresh, seeded with these'.
-        returns the branch's info dict ({'name': ...}), or None on failure."""
-        return self._call("clone", spec)
+        """leave this agent for a fresh branch of it: a NEW agent - its own
+        name, socket, session file and scratch - launched from this one's
+        state, which this client then moves to. the agent left behind is
+        closed if the tab owned it, and runs on if it is served elsewhere.
+        spec is an optional overrides dict of the branch's nameable state
+        (model, system_prompt, messages, tools, skills, reasoning_effort,
+        temperature, max_steps): a key present overrides - even with a
+        None/empty value - and an absent key inherits, so
+        clone({'messages': [...]}) is 'a fresh agent, seeded with these'.
+        returns the branch's info dict ({'name': ...}), or None on failure
+        (an unknown spec key, or a client with no tab to launch for it)."""
+        if self._tab is None:
+            return None
+        return self._tab.branch(spec)
 
     def load(self, path):
-        with self._ctrl_lock:
-            ok, _result, error = self._ctrl.control("load", path)
-        if not ok:
-            self._control_failed("load", error)
-        return ok
+        """leave this agent for the session saved at `path`: a new agent is
+        launched from the file and this client moves to it - or, when that
+        session is already live, to the agent serving it. returns whether it
+        went; False leaves the client where it was."""
+        if self._tab is None:
+            return False
+        return self._tab.open_session(path)
 
     def close(self):
         try:
@@ -332,12 +396,26 @@ class _Worker(threading.Thread):
         self._sample_chars = 0
         self._interrupted = False
         self._in_flight = False
+        # set while the agent's stream is gone (see _lost): no prompt can be
+        # run from this tab until its client is moved to another agent.
+        self.lost = False
+        # the stream last pumped: a different one on the client means it
+        # moved to another agent (see _moved).
+        self._stream = client.stream
 
     @property
     def ui(self):
         """the UI the agent's questions are answered through on this
         worker's screen - what a `:`-command runs under (cai.ui.set_ui)."""
         return self._ui
+
+    def adopt_running(self):
+        """take up a turn that was already in flight when this client
+        connected (the agent's get_info said busy): mark the screen and
+        status busy now, since no event announced the turn's start here. its
+        remaining events and its RESULT arrive on the stream as usual. called
+        before the thread starts."""
+        self._begin()
 
     def mark_interrupted(self):
         """flag the in-flight run as Ctrl-C'd so the RESULT notes it once the
@@ -350,7 +428,19 @@ class _Worker(threading.Thread):
                 if not self._take_job():
                     break
             if not self._pump():
-                break
+                if not self._await_move():
+                    break
+
+    def _await_move(self):
+        """the agent is gone: wait for the client to be pointed at another one
+        (the tab attached elsewhere - :agents), which brings this worker back
+        to life. False when the tab is closed first."""
+        while not self._stop_event.is_set():
+            if self._client.stream is not self._stream:
+                self.lost = False
+                return True
+            time.sleep(_PUMP_TIMEOUT)
+        return False
 
     def _take_job(self):
         """submit the next queued local prompt, if any. False on the stop
@@ -380,32 +470,53 @@ class _Worker(threading.Thread):
 
     def _pump(self):
         """wait up to _PUMP_TIMEOUT for the stream and render what arrived.
-        False once the wire is gone (EOF or a dead socket)."""
+        False once the wire is gone (EOF or a dead socket). the stream is
+        read off the client afresh each time: when the client moved to
+        another agent, the old stream dying under a read is not a loss."""
+        stream = self._client.stream
+        if stream is not self._stream:
+            self._stream = stream
+            self._moved()
         try:
-            readable, _, _ = select.select([self._client.stream.channel], [], [], _PUMP_TIMEOUT)
+            readable, _, _ = select.select([stream.channel], [], [], _PUMP_TIMEOUT)
         except (OSError, ValueError):
             readable = None
         if readable is None:
+            if self._client.stream is not stream:
+                return True
             self._lost(None)
             return False
         if not readable:
             return True
         try:
-            messages = self._client.recv()
+            messages = stream.recv()
         except OSError as e:
+            if self._client.stream is not stream:
+                return True
             self._lost(e)
             return False
         if messages is None:
+            if self._client.stream is not stream:
+                return True
             self._lost(None)
             return False
         for msg in messages:
-            self._handle_message(msg)
+            self._handle_message(stream, msg)
         return True
+
+    def _moved(self):
+        """the client now talks to another agent. a turn in flight on the
+        one it left is no longer this screen's - close it out - and one in
+        flight on the agent it arrived at is taken up, as on a fresh attach."""
+        if self._in_flight:
+            self._end(None)
+        if self._client.get_info().get("busy"):
+            self._begin()
 
     # not `_handle`: python 3.13's threading.Thread keeps its own thread handle
     # in an attribute of that name, which would replace this method.
-    def _handle_message(self, msg):
-        if self._client.stream.answer(msg, self._ui):
+    def _handle_message(self, stream, msg):
+        if stream.answer(msg, self._ui):
             return
         kind = msg.get("type")
         if kind == Wire.EVENT:
@@ -438,11 +549,17 @@ class _Worker(threading.Thread):
 
     def _lost(self, error):
         """the stream is gone: close out an in-flight turn and, unless we are
-        shutting down anyway, say so."""
+        shutting down anyway, say so. the agent of a tab that serves its own
+        only goes with the tab; one served elsewhere can finish or be killed
+        under an open tab, which is then left showing its conversation."""
         if self._in_flight:
             self._end(None)
-        if error is not None and not self._stop_event.is_set():
+        if self._stop_event.is_set():
+            return
+        self.lost = True
+        if error is not None:
             self._transcript.note(f"[error: {error}]\n", Screen.ERROR)
+        self._transcript.note("[the agent is gone — :q closes this tab]\n", Screen.META)
 
     def _update_status(self, event):
         if event.type == EventType.CONTENT:
