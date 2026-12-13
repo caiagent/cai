@@ -43,11 +43,8 @@ def _id_problem(name):
 
     if "/" in name or name in (".", ".."):
         return f"--headless {name!r}: an id cannot contain '/'"
-    try:
-        probe = AgentsRegistry.connect(name)
-    except OSError:
+    if not AgentsRegistry.alive(name):
         return None
-    probe.close()
     return f"--headless {name!r}: an agent of that id is already being served"
 
 
@@ -66,12 +63,7 @@ def _served(agent_id):
 
     if not os.path.exists(AgentsRegistry.sock_path(agent_id)):
         return False
-    try:
-        channel = AgentsRegistry.connect(agent_id)
-    except OSError:
-        return False
-    channel.close()
-    return True
+    return AgentsRegistry.alive(agent_id)
 
 
 def _exit_with_parent(parent_id):
@@ -106,7 +98,15 @@ def run(name=None,
     from cai.agent import Agent
     from cai.environment import Environment
     from cai.session import autosave_hooks
+    from cai.agents_registry import AgentsRegistry
     from cai.wired_agent import UnixWiredAgent
+
+    try:
+        # a headless agent is there to be reached: no private registry.
+        AgentsRegistry.prepare(private_ok=False)
+    except OSError as e:
+        print(f"cai: --headless: {e}", file=sys.stderr)
+        return 1
 
     if name is not None:
         problem = _id_problem(name)

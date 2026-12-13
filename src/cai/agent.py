@@ -36,6 +36,7 @@ import threading
 from cai import config
 from cai import paths
 from cai import usage
+from cai.agents_registry import AgentsRegistry
 from cai.api import OpenAiApi
 from cai.environment import Environment
 from cai.events import Event, EventType
@@ -184,6 +185,7 @@ class Agent:
     _scratch_owned = False
     tokens = 0
     display_name = None
+    _access_token = None
 
     def __init__(self,
                  *,
@@ -273,6 +275,9 @@ class Agent:
         # a saved session does not keep it.
         self._scratch = scratch
         self._scratch_owned = False
+        # the secret a client presents to drive this agent over its socket;
+        # made on first use: see access_token.
+        self._access_token = None
         self.tools_registry = ToolsRegistry(self.env, agent=self)
 
         # registers the env's agent-bound tools (the sub-agent tools by default).
@@ -898,6 +903,15 @@ class Agent:
             return run.text.strip()
         finally:
             run.close()
+
+    def access_token(self):
+        """the secret a client must present to drive this agent over its
+        socket (AgentsRegistry.connect), made on first call and the same for
+        the agent's life: the server files it in the tokens folder, and a
+        local MCP server this agent spawns is handed it as CAI_AGENT_TOKEN."""
+        if self._access_token is None:
+            self._access_token = AgentsRegistry.new_token()
+        return self._access_token
 
     def scratch(self):
         """the agent's scratch directory, created on first call. an inherited

@@ -135,11 +135,15 @@ _stand_ins = []
 
 
 class _StandInParent:
-    """a socket at a parent's path that accepts and holds every connection -
-    what a child needs of its parent to stay alive - and reads none of it."""
+    """a socket at a parent's path that takes whoever presents its token and
+    holds the connection - what a child needs of its parent to stay alive -
+    and reads nothing more of it."""
 
     def __init__(self, name):
         AgentsRegistry.ensure_dir()
+        self.name = name
+        self.token = AgentsRegistry.new_token()
+        AgentsRegistry.write_token(name, self.token)
         self.path = AgentsRegistry.sock_path(name)
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.path)
@@ -153,7 +157,13 @@ class _StandInParent:
                 connection, _address = self.listener.accept()
             except OSError:
                 return
+            threading.Thread(target=self._admit, args=(connection,), daemon=True).start()
+
+    def _admit(self, connection):
+        if AgentsRegistry.admit(connection, self.token):
             self.held.append(connection)
+            return
+        connection.close()
 
     def close(self):
         """stop being served: what closing the parent looks like to a child."""
@@ -168,6 +178,7 @@ class _StandInParent:
             os.unlink(self.path)
         except OSError:
             pass
+        AgentsRegistry.remove_token(self.name)
 
 
 class _Served:

@@ -107,7 +107,8 @@ cai.mcp_server("linear",
 
 # sandboxes - the command a tool process runs behind (see "Sandboxing tool
 # processes"): the python tool, an MCP server by name, or "*" for the rest
-cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}"])
+cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}",
+                       "--tmpfs", "{tokens}", "--unshare-pid", "--proc", "/proc"])
 
 # settings - the same object the TUI's :config overlay edits
 cai.settings.show_reasoning = False
@@ -208,6 +209,40 @@ it runs: it shows in `:agents`, can be attached to, and can launch sub-agents.
 Its questions still go to its own terminal. The socket is removed when the run
 ends.
 
+### Access to a served agent
+
+Every served agent writes a token of its own to `~/.config/cai/tokens/ID`,
+beside the `agents` folder its socket is in, and takes a connection only from
+a client that presents it. There are no roles: a process that can read that
+folder can do everything to every agent - read its conversation, prompt it,
+change its tools and paths, answer its questions, kill it - and a process
+that cannot, can do nothing to any. `--attach`, `--tail`, the TUI and an
+agent's own sub-agents read the folder, so nothing changes for you; the
+token is removed with the socket.
+
+- A tool is kept out by its sandbox, and only by that: see `{tokens}` under
+  "Sandboxing tool processes". A tool with no sandbox reads the folder like
+  any process of yours. The built-in file tools refuse the folder whatever
+  paths are allowed.
+- A local MCP server is handed the token of the agent that spawned it - that
+  one only - as `CAI_AGENT_TOKEN`, so it can reach its agent from inside a
+  sandbox that hides the folder.
+- An agent whose token is out of reach shows in `:agents` as `locked`, by its
+  id alone; picking it, or `--attach ID` / `--tail ID`, says `no access to
+  the agent`.
+- An agent started by an earlier cai has no token: restart it to attach.
+
+`CAI_REGISTRY=DIR` moves both folders (`DIR/agents`, `DIR/tokens`) for a cai
+and everything it starts - its sub-agents and tools. Agents in one registry
+do not see those in another. When the folders cannot be used - cai running
+inside a sandbox that shows `~/.config/cai` read-only - the TUI and a
+one-shot run make a private registry in a temp folder, say so, and remove it
+on the way out: their sub-agents work, and no `cai --attach` elsewhere
+reaches them unless it is given the same `CAI_REGISTRY`. `--headless` does
+not fall back - a headless agent nobody can reach is no use - and neither
+does a `CAI_REGISTRY` you set yourself; both fail saying why. A socket path
+is limited to 107 bytes, so the folder has to be a short one.
+
 `--tail` attaches to a served agent's unix socket (`~/.config/cai/agents/`)
 and prints the conversation as it happens — the backlog first, then the live
 stream; it never sends, so the agent can't be driven from a tail. `--watch`
@@ -303,7 +338,8 @@ and opening at the cursor, so `EDITOR=code` works as is.
   One that needs the agent it runs for (its name, messages, scratch dir)
   reads `cai.current_agent()` inside the call, the way `cai.current_ui()`
   and `cai.scratch_dir()` work; an MCP server, being another process, gets
-  the agent's name as `CAI_AGENT` instead.
+  the agent's name as `CAI_AGENT` and the token its socket takes as
+  `CAI_AGENT_TOKEN` instead - that one agent's, and no other's.
 - **MCP tools** come from MCP servers, named `<server>__<tool>` so two
   servers can each expose a `search` without colliding. `fs` ships built in.
   A server is either a `mcps/*.py` MCPServer stdio script (mcp >= 2), or declared with
@@ -364,8 +400,10 @@ command to run as its last arguments (`bwrap`, `firejail`,
 `docker run …`):
 
 ```python
-# the python tool: everything read-only, the scratch directory writable
-cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}"])
+# the python tool: everything read-only, the scratch directory writable,
+# the agents' tokens hidden, other processes out of sight
+cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}",
+                       "--tmpfs", "{tokens}", "--unshare-pid", "--proc", "/proc"])
 # one MCP server
 cai.sandbox("github", ["firejail", "--profile=tools"])
 # every other tool process: read-only, no network
@@ -381,6 +419,16 @@ cai.sandbox("fs", None)
 - `{scratch}` and `{cwd}` in an argument become the agent's scratch directory
   and the working directory — the two paths a wrapper usually has to be told
   to show.
+- `{tokens}` becomes the folder holding the token of every served agent
+  (see "Access to a served agent"). A process that can read it can drive all
+  of your agents, the one that runs it included - change its tools, its
+  paths, answer its questions - so a sandbox meant to confine a tool mounts
+  something empty over it (`"--tmpfs", "{tokens}"`). That is only half of
+  it: through `/proc`, a process sees the environment and the files of every
+  other process of yours, so the tool also needs a process view of its own
+  (`"--unshare-pid", "--proc", "/proc"`). A sandbox without both keeps a
+  tool away from nothing here. To keep the ids of your agents from a tool as
+  well, hide the `agents` folder beside it the same way.
 - `{python}` and `{python_base}` become the Python installation cai itself
   runs from (`sys.prefix` and `sys.base_prefix` — the same directory unless
   cai is installed in a venv). A `mcps/<name>.py` server is run by cai's
@@ -398,6 +446,14 @@ cai.sandbox("fs", None)
   command and the tool's. Anything else the process needs from the
   environment, and every path it needs to see (the interpreter, the venv),
   is for the wrapper's own flags.
+- One variable never goes that way: `CAI_AGENT_TOKEN`, the secret a local MCP
+  server reaches its own agent with. A command line can be read by every
+  user of the machine, so the token is only in the environment the wrapper
+  inherits. `bwrap` passes it on unless told `--clearenv`; a wrapper that
+  keeps a list of variables needs this key on it
+  (`sudo --preserve-env=CAI_AGENT_TOKEN`). Never restate its value in the
+  wrapper's own arguments. A server that does not get the key cannot reach
+  its agent, and nothing else changes for it.
 - The unit is a **process**. All tools of one MCP server share its sandbox;
   function tools (`@cai.tool`) run inside cai and remote servers (`url=`) run
   elsewhere, so neither can have one.

@@ -745,13 +745,17 @@ def _serve_run(run):
     could not be bound (the run then goes on unserved)."""
     import threading
 
+    from cai.agents_registry import AgentsRegistry
     from cai.wired_agent import UnixWiredAgent
 
     try:
+        private = AgentsRegistry.prepare(private_ok=True)
         server = UnixWiredAgent(run.agent, keep_ui=True)
     except OSError as e:
         _diag(f"[not served on a socket: {e}]")
         return None
+    if private is not None:
+        _diag(f"[the agents registry is not usable: serving privately at {private}]")
     threading.Thread(target=server.serve, daemon=True, name="cai-run-serve").start()
     return server
 

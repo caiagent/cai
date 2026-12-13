@@ -9,7 +9,7 @@ import threading
 import time
 
 from cai import usage
-from cai.channel import connect
+from cai.agents_registry import AgentsRegistry
 from cai.events import EventType
 from cai.screen import Screen
 from cai.ui import BaseUI
@@ -47,8 +47,8 @@ class AgentClient:
     def __init__(self, path, tab=None):
         self._tab = tab
         self.path = path        # the socket this client is on (follows move)
-        self.stream = Wire(connect(path))
-        self._ctrl = Wire(connect(path))
+        self.stream = Wire(AgentsRegistry.connect_path(path))
+        self._ctrl = Wire(AgentsRegistry.connect_path(path))
         self._ctrl_lock = threading.Lock()
         # control ops the agent refused, waiting for drain_errors to hand
         # them to the screen alongside the agent's own.
@@ -59,9 +59,9 @@ class AgentClient:
         connections to the one it was on. both new connections are made
         first, so a path nobody serves raises OSError and changes nothing.
         the worker notices the new stream on its next pump."""
-        stream = Wire(connect(path))
+        stream = Wire(AgentsRegistry.connect_path(path))
         try:
-            ctrl = Wire(connect(path))
+            ctrl = Wire(AgentsRegistry.connect_path(path))
         except OSError:
             stream.channel.close()
             raise
@@ -589,8 +589,6 @@ def _agent_control(name, op):
     """connect to an agent's socket and run one read-only control op; returns its
     value, or None if the socket is gone/unreachable. the :agents view reads
     everything this way - solely over ~/.config/cai/agents/*.sock."""
-    from cai.agents_registry import AgentsRegistry
-
     try:
         channel = AgentsRegistry.connect(name)
     except OSError:

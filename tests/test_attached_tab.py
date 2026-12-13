@@ -12,7 +12,7 @@ import time
 import pytest
 
 from cai.agent import Agent
-from cai.channel import connect
+from cai.agents_registry import AgentsRegistry
 from cai.environment import Environment
 from cai.origin import first_prompt, subagent_origin
 from cai.tui import _Shared, _Tab, _Tabs
@@ -89,14 +89,20 @@ def terminal(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def served(tmp_path):
+def registry(tmp_path, monkeypatch):
+    """the agents registry in a tmp dir, so a name resolves to a test socket."""
+    monkeypatch.setenv("CAI_REGISTRY", str(tmp_path))
+
+
+@pytest.fixture
+def served(registry):
     """serve(api) -> (agent, server): an agent served on a socket the way a
     process of its own would serve it - nothing a tab is handed but the path."""
     servers = []
 
     def serve(api):
         agent = Agent(name="elsewhere", model="m", api=api, env=Environment())
-        server = UnixWiredAgent(agent, path=str(tmp_path / "elsewhere.sock"))
+        server = UnixWiredAgent(agent)
         threading.Thread(target=server.serve, daemon=True).start()
         servers.append(server)
         return agent, server
@@ -151,13 +157,13 @@ def test_first_prompt_is_the_first_thing_the_user_typed():
 def test_get_info_reports_busy_and_the_first_prompt(served):
     api = GatedApi(["done"])
     agent, server = served(api)
-    client = Wire(connect(server.path))
+    client = Wire(AgentsRegistry.connect_path(server.path))
     try:
         ok, info, _error = client.control("get_info")
         assert ok and info["busy"] is False and info["first_prompt"] == ""
         client.send_submit("count the files")
         assert api.started.wait(5)
-        other = Wire(connect(server.path))
+        other = Wire(AgentsRegistry.connect_path(server.path))
         try:
             ok, info, _error = other.control("get_info")
         finally:
@@ -194,7 +200,7 @@ def test_closing_a_tab_leaves_an_agent_served_elsewhere_running(terminal, served
     tabs.close_all()
     assert tabs.count() == 0
     # still served, and its tools were not closed from under it.
-    client = Wire(connect(server.path))
+    client = Wire(AgentsRegistry.connect_path(server.path))
     try:
         ok, info, _error = client.control("get_info")
     finally:
@@ -205,7 +211,7 @@ def test_closing_a_tab_leaves_an_agent_served_elsewhere_running(terminal, served
 def test_a_tab_takes_up_a_turn_already_in_flight(terminal, served):
     api = GatedApi(["late ", "answer"])
     agent, server = served(api)
-    owner = Wire(connect(server.path))
+    owner = Wire(AgentsRegistry.connect_path(server.path))
     tab = None
     try:
         owner.send_submit("started before the tab opened")
@@ -226,17 +232,6 @@ def test_a_tab_takes_up_a_turn_already_in_flight(terminal, served):
 # :agents Enter: the tab attaches to a live agent (_Tab.attach)
 # --------------------------------------------------------------------------
 
-@pytest.fixture
-def registry(tmp_path, monkeypatch):
-    """the agents folder in a tmp dir, so a name resolves to a test socket."""
-    from cai.agents_registry import AgentsRegistry
-
-    def _sock_path(name):
-        return str(tmp_path / f"{name}.sock")
-
-    monkeypatch.setattr(AgentsRegistry, "sock_path", staticmethod(_sock_path))
-
-
 def _own_tab(tabs):
     """the TUI's own tab, in front - what :agents is opened from."""
     agent = Agent(name="mine", model="m", api=FakeApi(["ok"]), env=Environment())
@@ -249,7 +244,7 @@ def _own_tab(tabs):
 def _alive(path):
     """whether an agent answers on the socket at path."""
     try:
-        client = Wire(connect(path))
+        client = Wire(AgentsRegistry.connect_path(path))
     except OSError:
         return False
     try:
@@ -348,7 +343,7 @@ def test_attach_to_an_agent_that_is_gone_raises_and_the_tab_stays_put(terminal, 
 def test_a_steer_typed_in_an_attached_tab_reaches_the_running_agent(terminal, registry, served):
     api = GatedApi(["done"])
     agent, server = served(api)
-    owner = Wire(connect(server.path))
+    owner = Wire(AgentsRegistry.connect_path(server.path))
     tabs = _Tabs()
     own = _own_tab(tabs)
     try:
@@ -393,7 +388,7 @@ def test_the_last_client_leaving_does_not_end_a_turn(registry, served):
     # a detached tab, a --tail that ended - leaves the turn running.
     api = GatedApi(["done"])
     agent, server = served(api)
-    client = Wire(connect(server.path))
+    client = Wire(AgentsRegistry.connect_path(server.path))
     client.send_submit("the task")
     assert api.started.wait(5)
     client.channel.close()

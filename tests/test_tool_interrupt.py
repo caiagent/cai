@@ -38,6 +38,9 @@ class _Agent:
     def scratch(self):
         return None
 
+    def access_token(self):
+        return "stub-token"
+
 
 def _registry(tmp_path):
     server = tmp_path / "slow.py"

@@ -612,7 +612,9 @@ def _open_agents(screen, self_id, cfg, requests):
     live agent answers get_info (name, model, the ids of its children); the tree
     is linked from those children lists, and a child with no live socket of its
     own (finished, torn down) still shows as a leaf. preview reads a live agent's
-    conversation over its socket; Ctrl-K interrupts a live sub-agent.
+    conversation over its socket; Ctrl-K interrupts a live sub-agent. a live
+    agent this process holds no token for (AgentsRegistry.locked) shows by its
+    id alone, as locked: it answers nothing, and Enter on it is refused.
 
     Enter on a live agent returns its name: the caller attaches its tab to it
     (_Tab.attach), a full client of the agent. Enter on a finished one opens
@@ -626,9 +628,13 @@ def _open_agents(screen, self_id, cfg, requests):
 
     def _nodes():
         nodes = {}
+        locked = []
         for name in AgentsRegistry.list_names():
             info = _agent_control(name, "get_info")
-            if info is None: continue
+            if info is None:
+                if AgentsRegistry.locked(name):
+                    locked.append(name)
+                continue
             node = {}
             node["id"] = name
             node["parent"] = None
@@ -642,6 +648,22 @@ def _open_agents(screen, self_id, cfg, requests):
             node["children_ids"] = info.get("children") or []
             node["status"] = "running"
             node["live"] = True
+            node["locked"] = False
+            nodes[name] = node
+        # after the agents that answered, so they sit below them unless one
+        # of those names it as a child.
+        for name in locked:
+            node = {}
+            node["id"] = name
+            node["parent"] = None
+            node["name"] = name
+            node["model"] = ""
+            node["skills"] = []
+            node["tools"] = []
+            node["children_ids"] = []
+            node["status"] = "locked"
+            node["live"] = False
+            node["locked"] = True
             nodes[name] = node
         for node in list(nodes.values()):
             for cid in node["children_ids"]:
@@ -656,6 +678,7 @@ def _open_agents(screen, self_id, cfg, requests):
                 leaf["children_ids"] = []
                 leaf["status"] = "done"
                 leaf["live"] = False
+                leaf["locked"] = False
                 nodes[cid] = leaf
         for node in nodes.values():
             for cid in node["children_ids"]:
@@ -704,6 +727,10 @@ def _open_agents(screen, self_id, cfg, requests):
         status = node.get("status", "")
         if not node.get("present", True):
             status = "finished"
+        if node.get("locked"):
+            lines = [status[:width], ""]
+            lines.append(f"{SGR_DIM_GRAY}no access: this agent's token is out of reach{SGR_RESET}")
+            return lines[:max_lines]
         # a live agent told get_info its model, skills and tools (the node
         # carries them); a finished one is read from the settings its flow
         # saved, along with its transcript.
@@ -766,6 +793,9 @@ def _open_agents(screen, self_id, cfg, requests):
             return None
         if chosen.get("live"):
             return chosen["id"]
+        if chosen.get("locked"):
+            screen.write(f"[no access to the agent {chosen['id']}]\n", kind=Screen.META, block=True)
+            continue
         messages = _messages_for(chosen)
         if messages is None:
             screen.write("[no transcript for this agent]\n", kind=Screen.META, block=True)

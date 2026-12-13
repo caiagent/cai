@@ -49,6 +49,7 @@ import time
 import cai
 from cai import config
 from cai import hooks
+from cai.agents_registry import TOKEN_VAR
 from cai.tools import sandboxed_command
 
 
@@ -248,6 +249,8 @@ def _run_python(agent, code, timeout):
         names.append(name)
     own_env["CAI_PY_TOOLS"] = json.dumps(names)
     child_env = dict(os.environ)
+    # a snippet is never handed an agent's token (an MCP server is).
+    child_env.pop(TOKEN_VAR, None)
     child_env.update(own_env)
 
     out = tempfile.TemporaryFile()

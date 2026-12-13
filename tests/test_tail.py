@@ -24,7 +24,10 @@ from cai.wired_agent import UnixWiredAgent
 
 
 def _registry_at(monkeypatch, tmp_path):
-    monkeypatch.setattr(AgentsRegistry, "dir", staticmethod(lambda: str(tmp_path)))
+    """the registry in a tmp dir; returns its agents folder (the sockets)."""
+    monkeypatch.setenv("CAI_REGISTRY", str(tmp_path))
+    AgentsRegistry.ensure_dir()
+    return tmp_path / "agents"
 
 
 def _wait_for(predicate, message, timeout=5.0):
@@ -48,30 +51,30 @@ def _stale_socket(path):
 
 
 def test_live_names_skips_and_reaps_stale_sockets(monkeypatch, tmp_path):
-    _registry_at(monkeypatch, tmp_path)
-    _stale_socket(tmp_path / "dead.sock")
+    agents = _registry_at(monkeypatch, tmp_path)
+    _stale_socket(agents / "dead.sock")
 
     agent = make_agent(api=FakeApi(chunks=["hello"]))
-    served = UnixWiredAgent(agent, str(tmp_path / "alive.sock"))
+    served = UnixWiredAgent(agent, str(agents / "alive.sock"))
     thread = threading.Thread(target=served.serve, daemon=True)
     thread.start()
 
     assert tail.live_names() == ["alive"]
     # the probe that found the corpse also buried it.
-    assert not (tmp_path / "dead.sock").exists()
+    assert not (agents / "dead.sock").exists()
 
     served.close()
     thread.join(timeout=5)
 
 
 def test_registry_connect_reaps_only_on_refused(monkeypatch, tmp_path):
-    _registry_at(monkeypatch, tmp_path)
-    _stale_socket(tmp_path / "dead.sock")
+    agents = _registry_at(monkeypatch, tmp_path)
+    _stale_socket(agents / "dead.sock")
 
     # refused: the definitive stale signal - raised through, file reaped.
     with pytest.raises(ConnectionRefusedError):
         AgentsRegistry.connect("dead")
-    assert not (tmp_path / "dead.sock").exists()
+    assert not (agents / "dead.sock").exists()
 
     # missing: plain OSError, nothing to reap, nothing created.
     with pytest.raises(OSError):
@@ -79,12 +82,12 @@ def test_registry_connect_reaps_only_on_refused(monkeypatch, tmp_path):
 
     # live: connects, and the socket file stays.
     agent = make_agent(api=FakeApi(chunks=["hello"]))
-    served = UnixWiredAgent(agent, str(tmp_path / "alive.sock"))
+    served = UnixWiredAgent(agent, str(agents / "alive.sock"))
     thread = threading.Thread(target=served.serve, daemon=True)
     thread.start()
     conn = AgentsRegistry.connect("alive")
     conn.close()
-    assert (tmp_path / "alive.sock").exists()
+    assert (agents / "alive.sock").exists()
     served.close()
     thread.join(timeout=5)
 
@@ -94,16 +97,16 @@ def test_registry_connect_reaps_only_on_refused(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------
 
 def test_tail_replays_backlog_then_streams_live(monkeypatch, tmp_path):
-    _registry_at(monkeypatch, tmp_path)
+    agents = _registry_at(monkeypatch, tmp_path)
     # keep the test hermetic: the real settings read imports ~/.config/cai.
     monkeypatch.setattr(tail, "_settings", Settings)
     agent = make_agent(api=FakeApi(chunks=["hello"]))
-    served = UnixWiredAgent(agent, str(tmp_path / "a.sock"))
+    served = UnixWiredAgent(agent, str(agents / "a.sock"))
     serve_thread = threading.Thread(target=served.serve, daemon=True)
     serve_thread.start()
 
     # the owner drives one turn first, so the tail has a backlog to replay.
-    owner = channel.connect(str(tmp_path / "a.sock"))
+    owner = AgentsRegistry.connect("a")
     owner_wire = Wire(owner)
     assert run_turn_over(owner_wire, "hi") == "hello"
 
@@ -134,13 +137,13 @@ def test_tail_replays_backlog_then_streams_live(monkeypatch, tmp_path):
 
 
 def test_tail_unknown_agent_fails(monkeypatch, tmp_path, capsys):
-    _registry_at(monkeypatch, tmp_path)
+    agents = _registry_at(monkeypatch, tmp_path)
     assert tail.run("ghost") == 1
     assert "--tail 'ghost': no agent of that id is being served" in capsys.readouterr().err
 
 
 def test_bare_tail_without_live_agents_says_so(monkeypatch, tmp_path, capsys):
-    _registry_at(monkeypatch, tmp_path)
+    agents = _registry_at(monkeypatch, tmp_path)
     assert tail.run("") == 1
     assert "no available running agent" in capsys.readouterr().out
 

@@ -19,7 +19,7 @@ def _fs_path():
 
 
 class _StubAgent:
-    """the two attributes ToolsRegistry reads off its agent."""
+    """what ToolsRegistry reads off its agent."""
 
     def __init__(self, scratch=None, name=None):
         self._scratch = scratch
@@ -29,6 +29,9 @@ class _StubAgent:
         if callable(self._scratch):
             return self._scratch()
         return self._scratch
+
+    def access_token(self):
+        return "stub-token"
 
 
 def test_safe_path_confines_to_cwd(tmp_path, monkeypatch):

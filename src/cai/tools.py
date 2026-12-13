@@ -49,6 +49,7 @@ import requests
 import urllib3
 
 from cai import paths
+from cai.agents_registry import AgentsRegistry, TOKEN_VAR
 from cai.environment import Environment
 from cai.hooks import current_agent, reset_agent, set_agent
 
@@ -123,7 +124,8 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
 
     these holes are filled in the prefix's arguments: {scratch} with `scratch`
     (the agent's scratch directory - ValueError when the prefix names it and
-    there is none), {cwd} with the working directory, and {python} /
+    there is none), {cwd} with the working directory, {tokens} with the
+    folder holding every agent's token (to hide it: see cai.sandbox), and {python} /
     {python_base} with the installation cai itself runs from (sys.prefix /
     sys.base_prefix - the same directory unless cai lives in a venv). a
     mcps/<name>.py server is run by that interpreter, so those are the paths
@@ -132,7 +134,8 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
     a sandbox may start its command with an environment of its own, so the
     variables the tool process cannot work without do not ride on the
     inherited one: every CAI_* variable of this process and everything in
-    `env` are handed over through env(1), which runs inside the sandbox.
+    `env` are handed over through env(1), which runs inside the sandbox -
+    all but CAI_AGENT_TOKEN, a secret that must not show on a command line.
     anything else the process needs from the environment is the sandbox
     command's business."""
     argv = []
@@ -143,6 +146,10 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
             arg = arg.replace("{scratch}", scratch)
         if "{cwd}" in arg:
             arg = arg.replace("{cwd}", os.getcwd())
+        if "{tokens}" in arg:
+            # it has to exist for a wrapper to mount something over it.
+            AgentsRegistry.ensure_tokens_dir()
+            arg = arg.replace("{tokens}", AgentsRegistry.tokens_dir())
         if "{python_base}" in arg:
             arg = arg.replace("{python_base}", sys.base_prefix)
         if "{python}" in arg:
@@ -153,6 +160,10 @@ def sandboxed_command(prefix, command, env=None, scratch=None):
         if not key.startswith("CAI_"): continue
         carried[key] = value
     carried.update(env or {})
+    # an agent's token is never spelled out on a command line - every user
+    # of the machine can read those. it reaches a server in its environment
+    # alone, which the sandbox has to let through.
+    carried.pop(TOKEN_VAR, None)
     if carried:
         argv.append("env")
         for key in sorted(carried):
@@ -181,9 +192,12 @@ class LocalMCPServer:
 
     With `sandbox` (the argv prefix cai.sandbox registered for this server)
     the command runs behind it - see sandboxed_command; `scratch` fills the
-    prefix's {scratch} hole."""
+    prefix's {scratch} hole. `secret_env` is put in the process environment
+    like `env`, but is never spelled out on the sandbox's command line: the
+    wrapper has to let those variables through itself."""
 
-    def __init__(self, command, label, env=None, cwd=None, sandbox=None, scratch=None):
+    def __init__(self, command, label, env=None, cwd=None, sandbox=None, scratch=None,
+                 secret_env=None):
         self.label = label
         self._command = command
         self._cwd = cwd
@@ -191,9 +205,12 @@ class LocalMCPServer:
         self._sandbox = sandbox
         self._scratch = scratch
         self._popen_env = None
-        if env is not None:
+        if env is not None or secret_env is not None:
             self._popen_env = dict(os.environ)
-            self._popen_env.update(env)
+            self._popen_env.update(env or {})
+            # in the environment alone: a sandbox is handed `env` on its
+            # command line, which every user of the machine can read.
+            self._popen_env.update(secret_env or {})
         self._req_id = 0
         self._buf = bytearray()   # stdout bytes read but not yet split into lines
         self._process = None
@@ -591,13 +608,15 @@ def _function_tool_name(fn):
     return getattr(fn, "_cai_tool_name", fn.__name__)
 
 
-def server_from_spec(name, spec, extra_env=None, sandbox=None, scratch=None):
+def server_from_spec(name, spec, extra_env=None, secret_env=None, sandbox=None, scratch=None):
     """build a live MCP server connection from a declared spec - a
     RemoteMCPServer for a url spec, a LocalMCPServer for a command one.
     extra_env (the registry's CAI_SCRATCH/CAI_AGENT injection) is merged under a command
     spec's own env - a declared variable wins; a url server has no process to
-    inject into, so it is ignored there, and so are sandbox (the cai.sandbox
-    prefix a command server runs behind) and scratch (its {scratch} hole)."""
+    inject into, so it is ignored there, and so are secret_env (what goes in
+    the process environment only - see LocalMCPServer), sandbox (the
+    cai.sandbox prefix a command server runs behind) and scratch (its
+    {scratch} hole)."""
     if "url" in spec:
         return RemoteMCPServer(spec["url"], name,
                                headers=spec.get("headers"),
@@ -610,6 +629,7 @@ def server_from_spec(name, spec, extra_env=None, sandbox=None, scratch=None):
     return LocalMCPServer(spec["command"],
                           name,
                           env=env,
+                          secret_env=secret_env,
                           cwd=spec.get("cwd"),
                           sandbox=sandbox,
                           scratch=scratch)
@@ -1005,6 +1025,7 @@ class ToolsRegistry:
         if server is not None:
             return server
         extra_env = self._spawn_env()
+        secret_env = self._spawn_secrets()
         sandbox = self.env.sandbox_for(mcp_name)
         scratch = None
         if extra_env is not None:
@@ -1014,6 +1035,7 @@ class ToolsRegistry:
             server = server_from_spec(mcp_name,
                                       spec,
                                       extra_env=extra_env,
+                                      secret_env=secret_env,
                                       sandbox=sandbox,
                                       scratch=scratch)
         else:
@@ -1024,6 +1046,7 @@ class ToolsRegistry:
             server = LocalMCPServer([sys.executable, path],
                                     mcp_name,
                                     env=extra_env,
+                                    secret_env=secret_env,
                                     sandbox=sandbox,
                                     scratch=scratch)
         self._mcp_servers[mcp_name] = server
@@ -1032,7 +1055,8 @@ class ToolsRegistry:
     def _spawn_env(self):
         """the env injected into every local MCP spawn: the agent's scratch
         directory as CAI_SCRATCH and its name as CAI_AGENT, each only when
-        set; None for a bare registry or when neither is."""
+        set; None for a bare registry or when neither is. the agent's token
+        travels apart: see _spawn_secrets."""
         if self.agent is None:
             return None
         env = {}
@@ -1045,6 +1069,21 @@ class ToolsRegistry:
         if not env:
             return None
         return env
+
+    def _spawn_secrets(self):
+        """what a local MCP spawn gets in its environment and nowhere else -
+        never on the command line a sandbox is handed the rest on (see
+        sandboxed_command): the token of this registry's agent as
+        CAI_AGENT_TOKEN, so the server can reach the agent that spawned it
+        without reading the tokens folder, which holds every agent's. None for
+        a bare registry or a nameless agent."""
+        if self.agent is None:
+            return None
+        if not self.agent.name:
+            return None
+        secrets = {}
+        secrets[TOKEN_VAR] = self.agent.access_token()
+        return secrets
 
     def _call_function(self, name, arguments):
         fn = self._functions[name]
@@ -1190,8 +1229,10 @@ def mcp_server(name, command=None, url=None, env=None, headers=None, cwd=None, s
 def sandbox(name, command):
     """run a tool process inside a sandbox, from init.py:
 
-        # the python tool: everything read-only, scratch writable
-        cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}"])
+        # the python tool: everything read-only, scratch writable, the
+        # agents' tokens hidden, other processes out of sight
+        cai.sandbox("python", ["bwrap", "--ro-bind", "/", "/", "--bind", "{scratch}", "{scratch}",
+                               "--tmpfs", "{tokens}", "--unshare-pid", "--proc", "/proc"])
         cai.sandbox("github", ["firejail", "--profile=tools"])              # one MCP server
         cai.sandbox("*", ["bwrap", "--ro-bind", "/", "/", "--unshare-net"])  # every other one
         cai.sandbox("fs", None)                                             # this one: none
@@ -1203,12 +1244,22 @@ def sandbox(name, command):
     takes a command to run works. None means no sandbox.
 
     {scratch} and {cwd} in an argument are replaced with the agent's scratch
-    directory and the working directory; {python} and {python_base} with the
+    directory and the working directory; {tokens} with the folder holding the
+    token of every served agent (~/.config/cai/tokens) - a process that can
+    read it can drive all of them, its own included, so a sandbox meant to
+    confine a tool mounts something empty over it, and keeps the tool from
+    reading other processes' environment (/proc), where a local MCP server
+    carries its agent's token; {python} and {python_base} with the
     python installation cai runs from (sys.prefix and sys.base_prefix - one
     directory unless cai is in a venv), which a mcps/<name>.py server needs
     to see because cai's interpreter is what runs it. cai passes its own CAI_* variables
     (and a declared server's env=) to the process through env(1), whatever
-    the wrapper does with the environment - see sandboxed_command.
+    the wrapper does with the environment - see sandboxed_command. the one
+    it does not pass that way is CAI_AGENT_TOKEN, the secret an MCP server
+    reaches its agent with: it is in the environment the wrapper inherits,
+    and a wrapper that clears the environment has to keep that key (never by
+    restating its value on the command line) or the server cannot reach its
+    agent.
 
     what the process can then read, write and reach is what the wrapper
     allows; cai does not look inside it. a sandbox covers a process: function

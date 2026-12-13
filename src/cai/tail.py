@@ -280,6 +280,9 @@ def run(name):
             return 1
     try:
         conn = AgentsRegistry.connect(name)
+    except PermissionError as e:
+        print(f"cai: --tail {name!r}: {e}", file=sys.stderr)
+        return 1
     except OSError:
         print(f"cai: --tail {name!r}: no agent of that id is being served", file=sys.stderr)
         return 1

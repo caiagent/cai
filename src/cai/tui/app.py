@@ -131,8 +131,12 @@ def run(*,
     index = _command_index(_COMMANDS)
 
     tabs = _Tabs()
+    private = None
     try:
         if agent is not None:
+            # this TUI serves agents of its own: it needs a registry to bind
+            # them in, a private one when the common one cannot be used.
+            private = AgentsRegistry.prepare(private_ok=True)
             tab = _Tab.serving(agent, shared, tabs)
         else:
             if not attach:
@@ -140,6 +144,12 @@ def run(*,
                 if attach is None:
                     return 0
             tab = _Tab(AgentsRegistry.sock_path(attach), shared, tabs)
+    except PermissionError as e:
+        if attach:
+            print(f"cai: --attach {attach!r}: {e}", file=sys.stderr)
+        else:
+            print(f"cai: {e}", file=sys.stderr)
+        return 1
     except (ConnectionError, FileNotFoundError):
         print(f"cai: --attach {attach!r}: no agent of that id is being served", file=sys.stderr)
         return 1
@@ -178,6 +188,10 @@ def run(*,
         theme.apply(config.load_optional("theme", theme.DEFAULT))
     except ValueError as e:
         screen.write(f"[theme: {e}]\n", kind=Screen.META, block=True)
+
+    if private is not None:
+        screen.write(f"[the agents registry is not usable: serving privately at {private}]\n",
+                     kind=Screen.META, block=True)
 
     if agent is None:
         # an agent that was running before this TUI came: show where it is.

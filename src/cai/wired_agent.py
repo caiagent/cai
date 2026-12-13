@@ -706,10 +706,25 @@ class UnixWiredAgent:
     caller wanting a private socket (a test, an isolated child) passes its own."""
 
     def __init__(self, agent, path=None, *, backlog=8, keep_ui=False):
+        # the token a client must present; None for a private socket (a path
+        # outside the agents folder), which takes anyone who can reach its
+        # path. filed in the tokens folder before the bind: see write_token.
+        self.token = None
         if path is None:
             AgentsRegistry.ensure_dir()
             path = AgentsRegistry.sock_path(agent.name)
-        self.server = UnixSocketServer(path, backlog=backlog)
+            AgentsRegistry.check_sock_path(path)
+        # the socket's name in the registry - the agent's own unless a caller
+        # bound it under another - or None for a path outside the folder.
+        self._token_name = AgentsRegistry.name_of(path)
+        if self._token_name is not None:
+            self.token = agent.access_token()
+            AgentsRegistry.write_token(self._token_name, self.token)
+        try:
+            self.server = UnixSocketServer(path, backlog=backlog)
+        except OSError:
+            self._drop_token()
+            raise
         self.wired = WiredAgent(agent, keep_ui=keep_ui)
 
     @property
@@ -730,10 +745,33 @@ class UnixWiredAgent:
                 conn = self.server.accept()
             except OSError:
                 return                       # listener closed -> stop serving
+            if self.token is None:
+                self.wired.attach(conn)
+                continue
+            # off this thread: a client slow to present its token must not
+            # hold up the next one.
+            threading.Thread(target=self._admit, args=(conn,), daemon=True,
+                             name="cai-admit").start()
+
+    def _admit(self, conn):
+        """take `conn` among the clients once it has presented the token;
+        close it otherwise."""
+        if AgentsRegistry.admit(conn, self.token):
             self.wired.attach(conn)
+            return
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _drop_token(self):
+        if self._token_name is None:
+            return
+        AgentsRegistry.remove_token(self._token_name)
 
     def close(self):
         self.server.close()
+        self._drop_token()
         self.wired.shutdown()
 
     def __enter__(self):

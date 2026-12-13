@@ -24,6 +24,7 @@ _STATUS_COLOR = {
     'finished': SGR_GREEN,
     'failed':   SGR_RED,
     'stopped':  SGR_DIM_GRAY,
+    'locked':   SGR_DIM_GRAY,
 }
 
 

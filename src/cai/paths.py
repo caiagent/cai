@@ -25,6 +25,8 @@ always resolves. Stdlib-only."""
 import os
 from contextvars import ContextVar
 
+from cai.agents_registry import AgentsRegistry
+
 
 _SCRATCH_VAR = "CAI_SCRATCH"
 _ALLOWED_VAR = "CAI_ALLOWED_PATHS"
@@ -133,8 +135,8 @@ def _under(resolved, root):
 def safe_path(user_path):
     """resolve user_path relative to the cwd and reject traversal outside it;
     the session scratch directory (scratch_dir(), when set) and the
-    CAI_ALLOWED_PATHS grants are allowed too, a CAI_DISALLOWED_PATHS entry is
-    rejected wherever it sits, and a leading $CAI_SCRATCH addresses scratch by
+    CAI_ALLOWED_PATHS grants are allowed too, a CAI_DISALLOWED_PATHS entry and
+    the agents' tokens folder are rejected wherever they sit, and a leading $CAI_SCRATCH addresses scratch by
     name."""
     user_path = _expand_scratch(user_path)
     cwd = os.path.realpath(os.getcwd())
@@ -142,6 +144,10 @@ def safe_path(user_path):
     for root in disallowed_paths():
         if _under(resolved, root):
             raise ValueError(f"Error: path is disallowed: {user_path!r}")
+    # the agents' tokens: whoever reads one drives that agent, so no grant -
+    # not even a cwd above the folder - opens it to a tool.
+    if _under(resolved, os.path.realpath(AgentsRegistry.tokens_dir())):
+        raise ValueError(f"Error: path is disallowed: {user_path!r}")
     if _under(resolved, cwd):
         return resolved
     scratch = scratch_dir()
