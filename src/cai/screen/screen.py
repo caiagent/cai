@@ -818,13 +818,13 @@ class Screen:
 
     def clear_buffer(self):
         """clear the content buffer and refresh."""
-        self._buffer.clear()
-        self._state.viewport_offset = 0
-        self._state.cursor_row = 0
-        self._state.auto_scroll = True
-        self._new_content_below = False
-        self._current_kind = None
         with self._render_lock:
+            self._buffer.clear()
+            self._state.viewport_offset = 0
+            self._state.cursor_row = 0
+            self._state.auto_scroll = True
+            self._new_content_below = False
+            self._current_kind = None
             if self._focus_stack[-1] != 'main': return
             self._refresh_all()
 
@@ -1002,9 +1002,13 @@ class Screen:
             sys.stdout.flush()
 
             while True:
-                if self._resize_pending:
-                    self._resize_pending = False
-                    self._handle_resize()
+                # under the render lock: the rewrap rebuilds the buffer's
+                # segment tables, and the worker thread may be replacing a
+                # streamed block in them right now.
+                with self._render_lock:
+                    if self._resize_pending:
+                        self._resize_pending = False
+                        self._handle_resize()
 
                 # service any pending cross-thread UI request (e.g. an
                 # allow/deny confirmation issued by the LLM worker) before
