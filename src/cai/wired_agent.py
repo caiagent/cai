@@ -318,6 +318,14 @@ class WiredAgent:
             self.ui.cancel_pending()
         self._wake()
 
+    def client_count(self):
+        """how many clients are attached right now. every connection counts,
+        whatever it is for: a TUI tab, a --tail, a parent agent's link to its
+        child - and the one asking, when it is asked over a wire (get_info
+        'clients')."""
+        with self._wires_lock:
+            return len(self._wires)
+
     def serve(self):
         """serve until shutdown. a reader thread select()s the wires; this (the
         caller's) thread is the worker. blocking."""
@@ -669,6 +677,8 @@ class WiredAgent:
             value["pending_steer"] = agent.steer_count()
             value["tokens"] = agent.tokens
             value["busy"] = agent.busy()
+            # the asking client included: it is attached too.
+            value["clients"] = self.client_count()
             # list() is an atomic snapshot of a list a run may be appending to.
             value["first_prompt"] = first_prompt(list(agent.messages))
             return True, value, None

@@ -9,6 +9,7 @@ import os
 import select
 import socket
 import threading
+import time
 
 import pytest
 
@@ -765,6 +766,37 @@ def test_a_turn_broadcasts_to_every_connected_client(tmp_path):
     served.close()
     a.channel.close()
     b.channel.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_get_info_counts_the_attached_clients(tmp_path):
+    path = str(tmp_path / "a.sock")
+    agent = make_agent()
+    served = UnixWiredAgent(agent, path)
+    thread = threading.Thread(target=served.serve, daemon=True)
+    thread.start()
+    assert served.wired.client_count() == 0
+
+    a = Wire(channel.connect(path))
+    ok, info, error = a.control("get_info")
+    assert info["clients"] == 1               # the asker itself counts
+
+    b = Wire(channel.connect(path))
+    ok, info, error = b.control("get_info")
+    assert info["clients"] == 2
+    assert served.wired.client_count() == 2
+
+    # b leaves: the reader drops it on EOF, a moment after the close
+    b.channel.close()
+    deadline = time.monotonic() + 5
+    while served.wired.client_count() != 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    ok, info, error = a.control("get_info")
+    assert info["clients"] == 1
+
+    served.close()
+    a.channel.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
 
