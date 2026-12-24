@@ -775,9 +775,30 @@ def test_streaming_mid_stream_drop_raises_without_retry(monkeypatch):
     gen = client().chat([], "m", stream=True)
     first = next(gen)
     assert first[0] == "par"
-    with pytest.raises(ApiError):
+    with pytest.raises(ApiError) as err:
         next(gen)
     assert len(rec.calls) == 1
+    assert err.value.dropped is True
+    assert err.value.retryable is False       # content went out: never replayed
+
+
+def test_streaming_drop_while_reasoning_is_retryable(monkeypatch):
+    # nothing of the answer was handed out yet (reasoning only), so the
+    # caller's retry loop may ask again.
+    def lines_then_die():
+        yield sse({"choices": [{"delta": {"reasoning": "hmm"}, "finish_reason": None}]})
+        raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+
+    resp = FakeResponse()
+    resp.iter_lines = lines_then_die
+    rec = install(monkeypatch, resp)
+    gen = client().chat([], "m", stream=True)
+    assert next(gen)[1] == "hmm"
+    with pytest.raises(ApiError) as err:
+        next(gen)
+    assert len(rec.calls) == 1
+    assert err.value.dropped is True
+    assert err.value.retryable is True
 
 
 def test_streaming_empty_stream_yields_final_only(monkeypatch):
@@ -819,6 +840,44 @@ def test_call_llm_failed_turn_leaves_messages_untouched():
     with pytest.raises(ApiError):
         next(gen)
     assert messages == [{"role": "user", "content": "hi"}]
+
+
+class DropsWhileReasoningApi:
+    """an api whose first stream breaks off while the model is still
+    reasoning; the second one answers."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, model, **kwargs):
+        self.calls += 1
+        n = self.calls
+        def gen():
+            if n == 1:
+                yield (None, "thinking", None, {})
+                raise ApiError("Response ended prematurely", retryable=True, dropped=True)
+            yield ("answer", None, None, {})
+        return gen()
+
+    def retry_wait(self, error, attempt):
+        return 0, 3
+
+
+def test_stream_cut_off_while_reasoning_is_asked_again():
+    from cai.llm import call_llm
+    from cai.events import EventType
+
+    api_ = DropsWhileReasoningApi()
+    messages = [{"role": "user", "content": "hi"}]
+    events = list(call_llm(messages, "m", api_, stream=True))
+    assert api_.calls == 2
+    retries = [e for e in events if e.type == EventType.RETRY]
+    assert len(retries) == 1
+    assert "cut off mid-stream" in retries[0].text
+    assert [e.text for e in events if e.type == EventType.CONTENT] == ["answer"]
+    # the broken attempt left nothing behind in the conversation
+    assert messages[-1]["content"] == "answer"
+    assert len(messages) == 2
 
 
 # --------------------------------------------------------------------------

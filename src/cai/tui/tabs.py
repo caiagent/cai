@@ -250,7 +250,7 @@ class _Tab:
         # an agent served elsewhere may be mid-turn: the stream only announces
         # what happens next, so the turn already in flight is taken up here.
         if info.get("busy"):
-            self.worker.adopt_running()
+            self.worker.adopt_running(info)
         self.worker.start()
         self.status_loop = _StatusLoop(self.status, self.stop)
         self.status_loop.start()

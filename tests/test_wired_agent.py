@@ -801,6 +801,45 @@ def test_get_info_counts_the_attached_clients(tmp_path):
     assert not thread.is_alive()
 
 
+def test_get_info_tells_a_late_client_the_turn_is_in_a_tool(tmp_path):
+    started = threading.Event()
+    release = threading.Event()
+    def slow_tool() -> str:
+        started.set()
+        release.wait(timeout=5)
+        return "tool-done"
+
+    agent = make_agent(tools=[slow_tool], api=ToolThenTextApi(tool_name="slow_tool"))
+    path = str(tmp_path / "a.sock")
+    served = UnixWiredAgent(agent, path)
+    thread = threading.Thread(target=served.serve, daemon=True)
+    thread.start()
+
+    a = Wire(channel.connect(path))
+    ok, info, error = a.control("get_info")
+    assert info["in_tool"] is False
+    a.send_submit("go")
+    assert started.wait(timeout=5)
+
+    # b attaches mid-tool: it saw no TOOL_CALL, get_info is how it knows
+    b = Wire(channel.connect(path))
+    ok, info, error = b.control("get_info")
+    assert info["busy"] is True
+    assert info["in_tool"] is True
+
+    release.set()
+    assert read_to_result(a) == "final"
+    assert read_to_result(b) == "final"
+    ok, info, error = b.control("get_info")
+    assert info["in_tool"] is False
+
+    served.close()
+    a.channel.close()
+    b.channel.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
 def test_control_result_is_unicast_to_the_asking_client(tmp_path):
     path = str(tmp_path / "a.sock")
     agent = make_agent(api=FakeApi(chunks=["hi"]))

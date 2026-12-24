@@ -409,13 +409,15 @@ class _Worker(threading.Thread):
         worker's screen - what a `:`-command runs under (cai.ui.set_ui)."""
         return self._ui
 
-    def adopt_running(self):
+    def adopt_running(self, info):
         """take up a turn that was already in flight when this client
-        connected (the agent's get_info said busy): mark the screen and
-        status busy now, since no event announced the turn's start here. its
-        remaining events and its RESULT arrive on the stream as usual. called
-        before the thread starts."""
+        connected (`info`, the agent's get_info, said busy): mark the screen
+        and status busy now, since no event announced the turn's start here -
+        nor the tool call it may be in the middle of (get_info 'in_tool'). its
+        remaining events and its RESULT arrive on the stream as usual."""
         self._begin()
+        if info.get("in_tool"):
+            self._status.tool()
 
     def mark_interrupted(self):
         """flag the in-flight run as Ctrl-C'd so the RESULT notes it once the
@@ -510,8 +512,9 @@ class _Worker(threading.Thread):
         flight on the agent it arrived at is taken up, as on a fresh attach."""
         if self._in_flight:
             self._end(None)
-        if self._client.get_info().get("busy"):
-            self._begin()
+        info = self._client.get_info()
+        if info.get("busy"):
+            self.adopt_running(info)
 
     # not `_handle`: python 3.13's threading.Thread keeps its own thread handle
     # in an attribute of that name, which would replace this method.

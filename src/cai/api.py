@@ -43,18 +43,26 @@ class ApiError(Exception):
     SystemOneApi.system_one() raise it instead of returning a sentinel, so a
     failed call can never read as the model answering with an empty string.
 
-    `retryable` says the failure was a transient one that hit before any
-    response body was read, so sending the same request again is safe and may
-    work; `retry_after` is the wait the server asked for (seconds, already
-    clamped), when it sent one. OpenAiApi.retry_wait() turns the two into the
-    next backoff - what a caller that passed retry=False drives its own retry
-    loop with."""
+    `retryable` says the failure was a transient one, so sending the same
+    request again is safe and may work: it hit before any response body was
+    read, or (`dropped`) the stream broke off before any of the answer's
+    content was handed out; `retry_after` is the wait the server asked for
+    (seconds, already clamped), when it sent one. OpenAiApi.retry_wait() turns
+    the two into the next backoff - what a caller that passed retry=False
+    drives its own retry loop with.
 
-    def __init__(self, message, status=None, retryable=False, retry_after=None):
+    `dropped` says a streamed response broke off part-way - the server or
+    something between closed the connection, or it went silent past the read
+    timeout. whatever the stream had yielded up to then (reasoning, when
+    retryable) is the failed attempt's and is not part of any answer."""
+
+    def __init__(self, message, status=None, retryable=False, retry_after=None,
+                 dropped=False):
         super().__init__(message)
         self.status = status
         self.retryable = retryable
         self.retry_after = retry_after
+        self.dropped = dropped
 
 
 def _retryable(status):
@@ -518,8 +526,10 @@ class OpenAiApi:
         before any byte was read), parse the SSE `data:` lines, reassemble
         tool-call argument fragments, and yield deltas as they arrive. The
         final yield carries the assembled tool calls + full usage. a drop
-        mid-stream raises ApiError without retrying - a retry would replay
-        output the consumer already saw.
+        mid-stream raises ApiError without retrying here, whatever `retry`
+        says: the deltas of the broken attempt are already with the consumer,
+        so only it can decide to start over (the error is flagged retryable
+        when that is safe - see _read_stream).
 
         `flight`, when given, receives the live response as soon as the POST
         came back, so the foreground poll loop can abort the socket under a
@@ -564,7 +574,19 @@ class OpenAiApi:
                     # _abort_flight); that is a kill, not a broken stream.
                     if interrupt is not None and interrupt.is_set():
                         record.aborted()
-                    raise _unusable(record, f"request {url} stream aborted: {e}")
+                        raise _unusable(record, f"request {url} stream aborted: {e}")
+                    # the stream broke off: the server (or a proxy before it)
+                    # closed the connection - a cap on how long one request
+                    # may run reads as 'Response ended prematurely' - or it
+                    # sent nothing for the whole read timeout. asking again
+                    # is safe while none of the answer went out: reasoning
+                    # shown twice is noise, content shown twice is a wrong
+                    # answer on a piped stdout.
+                    message = f"request {url} stream aborted: {e}"
+                    record.failed(message)
+                    raise ApiError(message,
+                                   retryable=not content_parts,
+                                   dropped=True)
                 if not line: continue
                 if not line.startswith(b"data: "): continue
 

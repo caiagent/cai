@@ -53,6 +53,7 @@ import threading
 from cai.agent import _tool_name
 from cai.agents_registry import AgentsRegistry
 from cai.channel import UnixSocketServer
+from cai.events import EventType
 from cai.origin import first_prompt
 from cai.ui import BaseUI
 from cai.wire import Wire
@@ -281,6 +282,11 @@ class WiredAgent:
         # when it queues one, uncounted by the worker when it is over.
         self._turns = 0
         self._turns_lock = threading.Lock()
+        # whether the turn in flight is inside a tool call, kept from the
+        # events as they are broadcast (see _send_event): a client that
+        # attaches mid-turn missed the TOOL_CALL that said so (get_info
+        # 'in_tool').
+        self._in_tool = False
         self._lock = threading.Lock()
         self._closed = False
         self._done = threading.Event()  # set once serving has ended (see wait_closed)
@@ -353,12 +359,12 @@ class WiredAgent:
         """broadcast one Event of a turn somebody else is driving - a one-shot
         run iterated on its own thread (cai.cli), not submitted over a wire -
         so the clients attached here still see it happen."""
-        self._broadcast("send_event", event)
+        self._send_event(event)
 
     def relay_result(self, text):
         """broadcast the final answer of a turn driven elsewhere (see
         relay_event)."""
-        self._broadcast("send_result", text)
+        self._send_result(text)
 
     def wait_closed(self, timeout=None):
         """block until serving has ended - a 'kill' op or shutdown() - or
@@ -552,6 +558,22 @@ class WiredAgent:
             except OSError:
                 self.disconnect(wire)
 
+    def _send_event(self, event):
+        """broadcast one Event of the turn in flight, noting first whether it
+        puts the turn inside a tool call or takes it out of one - so the note
+        is never behind what a client has been sent."""
+        if event.type == EventType.TOOL_CALL:
+            self._in_tool = True
+        elif event.type == EventType.TOOL_RESULT:
+            self._in_tool = False
+        self._broadcast("send_event", event)
+
+    def _send_result(self, text):
+        """broadcast a turn's final answer: the turn is over, and with it any
+        tool call it was cut off in (an interrupt, a raise)."""
+        self._in_tool = False
+        self._broadcast("send_result", text)
+
     def send_prompt(self, id, kind, message, **kw):
         """broadcast a PROMPT to every live wire (the WireUI's sender). raises
         OSError when no client is connected, so the WireUI falls back to its
@@ -572,12 +594,12 @@ class WiredAgent:
         try:
             run = self.agent.run(text)
             for event in run:
-                self._broadcast("send_event", event)
+                self._send_event(event)
             result = run.text
         except Exception as e:
             log.exception("wired turn failed")
             result = f"Error: {type(e).__name__}: {e}"
-        self._broadcast("send_result", result)
+        self._send_result(result)
 
     def _run_control(self, op, value, wire):
         """dispatch one control op and answer with a CONTROL_RESULT unicast back to
@@ -677,6 +699,9 @@ class WiredAgent:
             value["pending_steer"] = agent.steer_count()
             value["tokens"] = agent.tokens
             value["busy"] = agent.busy()
+            # a tool call the running turn is inside of: what a client that
+            # attached mid-turn shows until the next event says otherwise.
+            value["in_tool"] = value["busy"] and self._in_tool
             # the asking client included: it is attached too.
             value["clients"] = self.client_count()
             # list() is an atomic snapshot of a list a run may be appending to.

@@ -218,7 +218,9 @@ def _retry_event(error, attempt, attempts, delay):
     """the RETRY event for a model call that failed on `attempt` and is about
     to be tried again after `delay` seconds."""
     status = error.status
-    if status == 429:
+    if getattr(error, 'dropped', False):
+        what = "response cut off mid-stream"
+    elif status == 429:
         what = "rate limited (429)"
     elif status is None:
         what = "network error"
@@ -280,8 +282,10 @@ def _turn(api,
     while True:
         attempt += 1
 
-        # steps 1-2: one request. a temporary failure can only happen before
-        # the model sent anything, so no event of a failed attempt was yielded.
+        # steps 1-2: one request. a temporary failure happens before the
+        # model sent anything - or, for a stream that broke off, before any
+        # of its content: the failed attempt yielded reasoning events at
+        # most, never part of an answer. nothing of it is kept.
         record = RequestRecord()
         error = None
         try:
