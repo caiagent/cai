@@ -763,8 +763,9 @@ def test_streaming_connection_error_retried_then_raises(monkeypatch):
 
 
 def test_streaming_mid_stream_drop_raises_without_retry(monkeypatch):
-    # once bytes flowed a retry would replay output the consumer already saw:
-    # the partial deltas arrive, then the drop surfaces as ApiError, one POST.
+    # once bytes flowed the api does not retry on its own - the consumer
+    # already saw the partial deltas: the drop surfaces as ApiError, one POST,
+    # flagged so the caller's retry loop can ask again.
     def lines_then_die():
         yield sse({"choices": [{"delta": {"content": "par"}, "finish_reason": None}]})
         raise requests.ConnectionError("reset mid-stream")
@@ -779,7 +780,7 @@ def test_streaming_mid_stream_drop_raises_without_retry(monkeypatch):
         next(gen)
     assert len(rec.calls) == 1
     assert err.value.dropped is True
-    assert err.value.retryable is False       # content went out: never replayed
+    assert err.value.retryable is True
 
 
 def test_streaming_drop_while_reasoning_is_retryable(monkeypatch):
@@ -842,7 +843,7 @@ def test_call_llm_failed_turn_leaves_messages_untouched():
     assert messages == [{"role": "user", "content": "hi"}]
 
 
-class DropsWhileReasoningApi:
+class DropsMidStreamApi:
     """an api whose first stream breaks off while the model is still
     reasoning; the second one answers."""
 
@@ -855,6 +856,7 @@ class DropsWhileReasoningApi:
         def gen():
             if n == 1:
                 yield (None, "thinking", None, {})
+                yield ("ans", None, None, {})
                 raise ApiError("Response ended prematurely", retryable=True, dropped=True)
             yield ("answer", None, None, {})
         return gen()
@@ -867,14 +869,15 @@ def test_stream_cut_off_while_reasoning_is_asked_again():
     from cai.llm import call_llm
     from cai.events import EventType
 
-    api_ = DropsWhileReasoningApi()
+    api_ = DropsMidStreamApi()
     messages = [{"role": "user", "content": "hi"}]
     events = list(call_llm(messages, "m", api_, stream=True))
     assert api_.calls == 2
     retries = [e for e in events if e.type == EventType.RETRY]
     assert len(retries) == 1
     assert "cut off mid-stream" in retries[0].text
-    assert [e.text for e in events if e.type == EventType.CONTENT] == ["answer"]
+    # the broken attempt's start of an answer was shown live, then voided
+    assert [e.text for e in events if e.type == EventType.CONTENT] == ["ans", "answer"]
     # the broken attempt left nothing behind in the conversation
     assert messages[-1]["content"] == "answer"
     assert len(messages) == 2

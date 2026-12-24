@@ -283,9 +283,10 @@ def _turn(api,
         attempt += 1
 
         # steps 1-2: one request. a temporary failure happens before the
-        # model sent anything - or, for a stream that broke off, before any
-        # of its content: the failed attempt yielded reasoning events at
-        # most, never part of an answer. nothing of it is kept.
+        # model sent anything - or part-way through its stream, when that
+        # broke off: the events the failed attempt yielded (reasoning, the
+        # start of an answer) were shown live, and the RETRY event below
+        # tells the reader they are void. nothing of it is kept.
         record = RequestRecord()
         error = None
         try:

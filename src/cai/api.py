@@ -45,16 +45,16 @@ class ApiError(Exception):
 
     `retryable` says the failure was a transient one, so sending the same
     request again is safe and may work: it hit before any response body was
-    read, or (`dropped`) the stream broke off before any of the answer's
-    content was handed out; `retry_after` is the wait the server asked for
+    read, or (`dropped`) the stream broke off part-way; `retry_after` is the wait the server asked for
     (seconds, already clamped), when it sent one. OpenAiApi.retry_wait() turns
     the two into the next backoff - what a caller that passed retry=False
     drives its own retry loop with.
 
     `dropped` says a streamed response broke off part-way - the server or
     something between closed the connection, or it went silent past the read
-    timeout. whatever the stream had yielded up to then (reasoning, when
-    retryable) is the failed attempt's and is not part of any answer."""
+    timeout. whatever the stream had yielded up to then - reasoning, the
+    start of an answer - is the failed attempt's: a caller that asks again
+    gets the whole answer anew and must keep nothing of the broken one."""
 
     def __init__(self, message, status=None, retryable=False, retry_after=None,
                  dropped=False):
@@ -529,7 +529,7 @@ class OpenAiApi:
         mid-stream raises ApiError without retrying here, whatever `retry`
         says: the deltas of the broken attempt are already with the consumer,
         so only it can decide to start over (the error is flagged retryable
-        when that is safe - see _read_stream).
+        and dropped - see _read_stream).
 
         `flight`, when given, receives the live response as soon as the POST
         came back, so the foreground poll loop can abort the socket under a
@@ -579,14 +579,12 @@ class OpenAiApi:
                     # closed the connection - a cap on how long one request
                     # may run reads as 'Response ended prematurely' - or it
                     # sent nothing for the whole read timeout. asking again
-                    # is safe while none of the answer went out: reasoning
-                    # shown twice is noise, content shown twice is a wrong
-                    # answer on a piped stdout.
+                    # is safe wherever it broke: nothing of a broken attempt
+                    # is kept (no message, no tool call run), so the worst is
+                    # a live display showing the start of an answer twice.
                     message = f"request {url} stream aborted: {e}"
                     record.failed(message)
-                    raise ApiError(message,
-                                   retryable=not content_parts,
-                                   dropped=True)
+                    raise ApiError(message, retryable=True, dropped=True)
                 if not line: continue
                 if not line.startswith(b"data: "): continue
 
