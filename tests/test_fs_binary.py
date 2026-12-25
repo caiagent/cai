@@ -83,11 +83,19 @@ def test_read_offsets_on_text_is_an_error():
     assert "line_start" in out
 
 
-def test_read_both_range_kinds_is_an_error():
+def test_read_both_range_kinds_uses_the_one_that_fits_the_file():
     with open("a.txt", "w") as f:
-        f.write("plain\n")
-    out = fs.read_file("a.txt", line_start=1, offset_start=0)
-    assert out.startswith("Error:")
+        f.write("one\ntwo\nthree\n")
+    out = fs.read_file("a.txt", line_start=2, line_end=2,
+                       offset_start=0, offset_end=0)
+    assert out == "2\ttwo\n\n[lines 2-2 of 3; call again with line_start=3]"
+
+    with open("blob.bin", "wb") as f:
+        f.write(bytes(range(32)))
+    out = fs.read_file("blob.bin", line_start=1, line_end=200,
+                       offset_start=16, offset_end=20)
+    assert out.startswith("00000010: 1011 1213")
+    assert "[bytes 16-20 of 32; call again with offset_start=20]" in out
 
 
 def test_read_binary_past_eof():

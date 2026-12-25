@@ -53,7 +53,6 @@ import threading
 from cai.agent import _tool_name
 from cai.agents_registry import AgentsRegistry
 from cai.channel import UnixSocketServer
-from cai.events import EventType
 from cai.origin import first_prompt
 from cai.ui import BaseUI
 from cai.wire import Wire
@@ -282,11 +281,6 @@ class WiredAgent:
         # when it queues one, uncounted by the worker when it is over.
         self._turns = 0
         self._turns_lock = threading.Lock()
-        # whether the turn in flight is inside a tool call, kept from the
-        # events as they are broadcast (see _send_event): a client that
-        # attaches mid-turn missed the TOOL_CALL that said so (get_info
-        # 'in_tool').
-        self._in_tool = False
         self._lock = threading.Lock()
         self._closed = False
         self._done = threading.Event()  # set once serving has ended (see wait_closed)
@@ -559,19 +553,11 @@ class WiredAgent:
                 self.disconnect(wire)
 
     def _send_event(self, event):
-        """broadcast one Event of the turn in flight, noting first whether it
-        puts the turn inside a tool call or takes it out of one - so the note
-        is never behind what a client has been sent."""
-        if event.type == EventType.TOOL_CALL:
-            self._in_tool = True
-        elif event.type == EventType.TOOL_RESULT:
-            self._in_tool = False
+        """broadcast one Event of the turn in flight."""
         self._broadcast("send_event", event)
 
     def _send_result(self, text):
-        """broadcast a turn's final answer: the turn is over, and with it any
-        tool call it was cut off in (an interrupt, a raise)."""
-        self._in_tool = False
+        """broadcast a turn's final answer."""
         self._broadcast("send_result", text)
 
     def send_prompt(self, id, kind, message, **kw):
@@ -700,8 +686,10 @@ class WiredAgent:
             value["tokens"] = agent.tokens
             value["busy"] = agent.busy()
             # a tool call the running turn is inside of: what a client that
-            # attached mid-turn shows until the next event says otherwise.
-            value["in_tool"] = value["busy"] and self._in_tool
+            # attached mid-turn shows until the next event says otherwise. the
+            # agent keeps it itself, so it holds for a run driven outside
+            # this server too (an SDK script iterating agent.run()).
+            value["in_tool"] = value["busy"] and agent.in_tool
             # the asking client included: it is attached too.
             value["clients"] = self.client_count()
             # list() is an atomic snapshot of a list a run may be appending to.

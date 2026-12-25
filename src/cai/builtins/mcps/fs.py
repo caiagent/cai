@@ -241,6 +241,9 @@ def read_file(file_path: str,
         line_end:     TEXT ONLY. Last line, inclusive (default line_start+199).
         offset_start: BINARY ONLY. First byte, 0-based (default 0).
         offset_end:   BINARY ONLY. End byte, exclusive (default offset_start+3200).
+
+    If both a line range and an offset range are given, the one that fits
+    the file's type is used and the other is ignored.
     """
     try:
         safe = safe_path(file_path)
@@ -248,13 +251,16 @@ def read_file(file_path: str,
         return str(e)
     wants_lines = line_start is not None or line_end is not None
     wants_offsets = offset_start is not None or offset_end is not None
-    if wants_lines and wants_offsets:
-        return ("Error: give line_start/line_end (text) or "
-                "offset_start/offset_end (binary), not both")
     try:
         binary = _is_binary(safe)
     except (IOError, OSError) as e:
         return f"Error: {e}"
+    if wants_lines and wants_offsets:
+        # models often fill in every range argument; keep the pair that fits
+        # the file and drop the other instead of failing the call.
+        if binary:
+            return _read_binary(safe, offset_start, offset_end)
+        return _read_text(safe, line_start, line_end)
     if binary and wants_lines:
         return (f"Error: {file_path} is binary - read it with "
                 f"offset_start/offset_end (byte offsets)")

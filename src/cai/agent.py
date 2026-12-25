@@ -266,6 +266,9 @@ class Agent:
         self.messages = []
         self.children = []   # ids of the sub-agents launched this session
         self.tokens = 0      # the last turn's usage total (what the conversation costs)
+        # whether the run in flight is inside a tool call, kept from its own
+        # events (see _noting_events) - so it holds whoever drives the run.
+        self.in_tool = False
         # the session scratch directory: one place tools exchange binary/bulky
         # intermediates as files (handed to every local MCP spawn as
         # CAI_SCRATCH). scratch= is an existing directory to use instead of
@@ -818,7 +821,7 @@ class Agent:
                                                       system_prompt,
                                                       self.messages,
                                                       interrupt=self.interrupt)
-                text = yield from self._noting_usage(strict_stream)
+                text = yield from self._noting_events(strict_stream)
                 return text
             run_stream = call_llm(self.messages,
                                   self._current_model,
@@ -835,15 +838,18 @@ class Agent:
                                   max_steps=self.max_steps,
                                   stream=stream,
                                   hooks_data={"agent": self})
-            text = yield from self._noting_usage(run_stream)
+            text = yield from self._noting_events(run_stream)
             return text
         finally:
             self._run_lock.release()
 
-    def _noting_usage(self, stream):
+    def _noting_events(self, stream):
         """pass a run's events through, remembering each USAGE event's total as
-        self.tokens; returns what the stream returns (the final text). closing
-        this generator closes the stream, as a plain `yield from` would."""
+        self.tokens and whether the run is inside a tool call as self.in_tool
+        (set as the TOOL_CALL is handed out, cleared on its TOOL_RESULT and
+        when the run ends, however it does); returns what the stream returns
+        (the final text). closing this generator closes the stream, as a
+        plain `yield from` would."""
         try:
             while True:
                 try:
@@ -852,8 +858,13 @@ class Agent:
                     return stop.value
                 if event.type == EventType.USAGE:
                     self.tokens = usage.total_tokens(event.usage)
+                elif event.type == EventType.TOOL_CALL:
+                    self.in_tool = True
+                elif event.type == EventType.TOOL_RESULT:
+                    self.in_tool = False
                 yield event
         finally:
+            self.in_tool = False
             stream.close()
 
     def run(self, prompt=None, *, strict_format=None):

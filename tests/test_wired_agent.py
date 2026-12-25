@@ -144,6 +144,7 @@ def make_agent(tools=None, skills=None, hooks=None, api=None):
     agent._run_lock = threading.Lock()
     agent.messages = []
     agent.children = []
+    agent.in_tool = False
     return agent
 
 
@@ -836,6 +837,47 @@ def test_get_info_tells_a_late_client_the_turn_is_in_a_tool(tmp_path):
     served.close()
     a.channel.close()
     b.channel.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_get_info_in_tool_holds_for_a_run_driven_outside_the_server(tmp_path):
+    # an SDK script serves its agent and iterates agent.run() itself: no
+    # event passes through the server, and a late client still learns of
+    # the tool call from get_info.
+    started = threading.Event()
+    release = threading.Event()
+    def slow_tool() -> str:
+        started.set()
+        release.wait(timeout=5)
+        return "tool-done"
+
+    agent = make_agent(tools=[slow_tool], api=ToolThenTextApi(tool_name="slow_tool"))
+    path = str(tmp_path / "a.sock")
+    served = UnixWiredAgent(agent, path)
+    thread = threading.Thread(target=served.serve, daemon=True)
+    thread.start()
+
+    run = agent.run("go")
+    driver = threading.Thread(target=run.wait, daemon=True)
+    driver.start()
+    assert started.wait(timeout=5)
+
+    a = Wire(channel.connect(path))
+    ok, info, error = a.control("get_info")
+    assert info["busy"] is True
+    assert info["in_tool"] is True
+
+    release.set()
+    driver.join(timeout=5)
+    assert not driver.is_alive()
+    assert run.text == "final"
+    ok, info, error = a.control("get_info")
+    assert info["busy"] is False
+    assert info["in_tool"] is False
+
+    served.close()
+    a.channel.close()
     thread.join(timeout=5)
     assert not thread.is_alive()
 
